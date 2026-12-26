@@ -412,7 +412,7 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
                 pump: "switch.veg_main_pump".into(),
                 mainline: Some("switch.espoe_irrigation_relay_2_3".into()),
                 max_shot_sec: 900,
-                pump_power_sensor: Some("sensor.f1_veg_main_pump_power".into()),
+                pump_power_sensor: Some("sensor.veg_main_pump_power".into()),
                 backup_pump: None,
                 sensor_node_restarts: vec![],
                 zones: vec![

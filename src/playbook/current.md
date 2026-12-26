@@ -24,6 +24,8 @@ Follow the water: **tank → pump → valve → slab → roots → drain.** Find
 
 If you cannot tell two causes apart, name the one check that would.
 
+**Always prove water moved.** An open valve and a pump switch that says "on" prove nothing. Pump watts during the shot, then VWC rising, do. Check both on every run.
+
 ## 3. Units and traps
 
 - **Dryback is relative:** (peak − now) ÷ peak × 100. From 60% to 36% VWC is a 40% dryback. `overnight_dryback_pct` and every target in section 5 use this.
@@ -134,6 +136,7 @@ Mixing order for a batch: Balance first, then Core, then Bloom, each mixed in be
 | Alert | Usual cause | Do |
 |---|---|---|
 | `LOW_TANK` | Used up, or a refill failed | Batch running? Leave it. If not, trigger `refill_action` **once** and tell the grower. |
+| `PUMP_NO_POWER` | A plug or breaker upstream of the pump switch is off, often left off by a dosing script | **No water at all, most urgent.** Tell the grower now, with the exact plug and when it went off. |
 | `HOLD_LONG` | Script died and left its hold on | Fill valve, mix pump and dosing pumps all off, and nothing moving for 15 min? Turn the hold off. If not, leave it and tell the grower. |
 | `FEED_EC` | Batch in progress, or an empty jug | Section 7 |
 | `FEED_PH` | Batch in progress, or drift | Section 7 |
@@ -180,6 +183,9 @@ If all is well, say so in one or two lines and stop. If asked a question, answer
 
 **pH 5.5 for 40 min, backup probe says 5.55, EC normal, 140 L in the tank.**
 → Dose 7 mL Balance. pH goes 5.50 → 5.62. Still needs 0.20: 7 × (0.20 ÷ 0.12) × 0.8 = 9 mL. pH reaches 5.77. One last dose of 2.4 mL lands it at 5.81. Stop.
+
+**Valves open for 3 min each, pump switch on, pump 0 W, all rows still falling 1 point an hour.** The pump's plug went off at 03:09, in the same second a dosing script stopped.
+→ *No water since 03:09 (certain). Plants at risk. Turn the pump's plug on, then check for normal watts and rising VWC. The script needs to put the plug back on when it stops early.*
 
 **Dryback was 22%, target 40–50%, stretch week 2.** Plants are small and VPD is 0.7.
 → *The room is too humid for plants this size to drink. Fix VPD first. No recipe change.*
