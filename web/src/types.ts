@@ -283,6 +283,7 @@ export interface BrainConfigView {
   model: string;
   base_url: string;
   playbook_md: string;
+  site_notes_md: string;
   wake_on_alerts: boolean;
   wake_debounce_min: number;
 }
@@ -295,6 +296,7 @@ export interface BrainConfigUpdate {
   api_key?: string;
   clear_api_key?: boolean;
   playbook_md: string;
+  site_notes_md: string;
   wake_on_alerts: boolean;
   wake_debounce_min: number;
 }

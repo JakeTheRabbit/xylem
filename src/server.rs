@@ -16,7 +16,7 @@ use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
 use crate::actuator::{ActiveShotInfo, Actuator};
-use crate::brain::{BRAIN_CONFIG_KEY, BrainEngine, default_playbook_md};
+use crate::brain::{BRAIN_CONFIG_KEY, BrainEngine, default_playbook_md, is_shipped_playbook};
 use crate::chemistry::{ActiveChemistryJob, ChemistryEngine, auto_discover_rooms_from_ha};
 use crate::engine::{self, SensorReading, ZoneEvaluation};
 use crate::ha::{EntityPickerItem, HaBackend, HaEntityState};
@@ -279,6 +279,9 @@ impl AppState {
                     }
                 }
 
+                if alerts.is_empty() {
+                    self.brain.alerts_cleared(room_id).await;
+                }
                 if brain_can_wake && !alerts.is_empty() {
                     let alert_codes: Vec<&str> = alerts.iter().map(|a| a.code).collect();
                     let wake_key = format!("{room_id}:{}", alert_codes.join(","));
@@ -296,7 +299,7 @@ impl AppState {
                             room_id.clone(),
                             format!("alert:{}", alert_codes.join(",")),
                             format!(
-                                "Active alerts fired on {} ({}). Diagnose root cause using get_room_dossier and get_ha_history before proposing or executing any action:\n{summary}",
+                                "These alerts are active in {} ({}). Find the cause, fix it if you are allowed to, and answer in the playbook's format:\n{summary}",
                                 mr.config.name, room_id
                             ),
                         ));
@@ -863,6 +866,20 @@ async fn api_manual_dose(
     Path(id): Path<String>,
     Json(req): Json<ManualDoseReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // In its own task, so closing the page mid-dose cannot leave the mix pump running.
+    tokio::spawn(manual_dose(st, id, req)).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?
+}
+
+async fn manual_dose(
+    st: Arc<AppState>,
+    id: String,
+    req: ManualDoseReq,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let (room_cfg, shadow, already_dosed) = {
         let mut rooms = st.rooms.write().await;
         let Some(mr) = rooms.get_mut(&id) else {
@@ -965,6 +982,9 @@ struct BrainConfigUpdate {
     #[serde(default)]
     clear_api_key: bool,
     playbook_md: String,
+    /// Left out by an older page: the saved notes stay as they are.
+    #[serde(default)]
+    site_notes_md: Option<String>,
     wake_on_alerts: bool,
     wake_debounce_min: u32,
 }
@@ -997,11 +1017,15 @@ async fn api_put_brain_config(
     {
         cfg.api_key = k.to_string();
     }
-    cfg.playbook_md = if req.playbook_md.trim().is_empty() {
-        default_playbook_md()
+    // An unedited playbook is stored blank, so it always follows the one this version ships.
+    cfg.playbook_md = if is_shipped_playbook(&req.playbook_md) {
+        String::new()
     } else {
         req.playbook_md
     };
+    if let Some(notes) = req.site_notes_md {
+        cfg.site_notes_md = notes.trim().to_string();
+    }
     cfg.wake_on_alerts = req.wake_on_alerts;
     cfg.wake_debounce_min = req.wake_debounce_min.clamp(1, 240);
 
@@ -1012,6 +1036,7 @@ async fn api_put_brain_config(
         )
     })?;
     st.broadcast_state().await;
+    let cfg = BrainEngine::load_config(&st.store);
     Ok(Json(json!({ "ok": true, "config": cfg.to_view() })))
 }
 
@@ -1019,6 +1044,22 @@ async fn api_put_brain_config(
 struct BrainChatReq {
     room_id: Option<String>,
     message: String,
+}
+
+/// Runs the Brain in its own task. A dose holds a pump on for minutes, and a browser that closes
+/// must not drop the run half way and leave the pump running or the room locked.
+async fn run_brain_detached(
+    st: Arc<AppState>,
+    room_id: Option<String>,
+    trigger: &'static str,
+    prompt: String,
+) -> anyhow::Result<BrainRunRecord> {
+    tokio::spawn(async move {
+        st.brain
+            .run_agent(&st, room_id.as_deref(), trigger, &prompt)
+            .await
+    })
+    .await?
 }
 
 async fn api_brain_chat(
@@ -1031,9 +1072,7 @@ async fn api_brain_chat(
             Json(json!({ "error": "Message cannot be empty" })),
         ));
     }
-    let rec = st
-        .brain
-        .run_agent(&st, req.room_id.as_deref(), "user_chat", req.message.trim())
+    let rec = run_brain_detached(st, req.room_id, "user_chat", req.message.trim().to_string())
         .await
         .map_err(|e| {
             (
@@ -1049,11 +1088,9 @@ async fn api_brain_wake(
     Path(id): Path<String>,
 ) -> Result<Json<BrainRunRecord>, (StatusCode, Json<Value>)> {
     let prompt = format!(
-        "Run a complete health and crop-steering diagnosis for room '{id}'. Call get_room_dossier first, then check get_ha_history for feed EC, feed pH, backup probes, and any active dosing/tank entities over the past 12 hours. Follow the Playbook laws and report exact findings and recommended next step."
+        "Check room '{id}' from tank to drain: anything stopping water, the feed, the tank, every row's real watering and dryback against its stage, and the probes. Answer in the playbook's format."
     );
-    let rec = st
-        .brain
-        .run_agent(&st, Some(&id), "manual_diagnose", &prompt)
+    let rec = run_brain_detached(st, Some(id), "manual_diagnose", prompt)
         .await
         .map_err(|e| {
             (

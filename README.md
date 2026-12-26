@@ -27,7 +27,7 @@ Instead of brittle `if/else` self-healing trees and blind EC boosters that overd
 2. **Layer 2 — Frontier Brain (`src/brain.rs`)**
    - Multi-turn tool-calling agent supporting **Anthropic** (`/v1/messages`) and **OpenAI-compatible** (`/v1/chat/completions`) endpoints.
    - Full Home Assistant Recorder history (`get_ha_history`) so it runs **empty-jug forensics** before diagnosing low EC (e.g., if Core moved EC `+0.78` and Bloom moved `+0.01`, it refuses to dose Core and alerts the grower to swap Bloom).
-   - Follows an editable **1-page Grower Playbook** synthesized from Athena Pro Line doctrine and real-world grow logs.
+   - Follows an editable **Grower Playbook** ([`src/playbook/current.md`](src/playbook/current.md)) built on Athena's irrigation targets and real faults. An unedited playbook updates with the app; **Site notes** hold what is true only for your rooms and are never overwritten.
    - 3 per-room autonomy levels: **Observe** (default, read + propose only), **Assisted** (alerts + bounded pH trims `<= 25 mL`), and **Autopilot** (bounded tools inside compiled Rust fuses and entity allowlists).
 
 ## Install as a Home Assistant Add-on

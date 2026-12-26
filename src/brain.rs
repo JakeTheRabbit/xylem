@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -14,77 +14,46 @@ use crate::model::{
     StagePreset,
 };
 use crate::safety::HardStop;
-use crate::server::AppState;
+use crate::server::{AppState, RoomLiveView};
 use crate::store::Store;
 
 pub const BRAIN_CONFIG_KEY: &str = "brain_config";
 
-/// Concise, battle-tested 1-page Grower Playbook synthesized from the legacy crop-steering doctrine,
-/// the Athena Irrigation Strategy / Pro Line Handbook, and real F1/F2 operating lessons.
+/// The Grower Playbook shipped with this version. Edit `src/playbook/current.md`; when it changes,
+/// keep the replaced text as `src/playbook/vN.md` and add it to `OLD_PLAYBOOKS`.
+const PLAYBOOK: &str = include_str!("playbook/current.md");
+const OLD_PLAYBOOKS: &[&str] = &[include_str!("playbook/v1.md")];
+
+/// Model rounds in one run. The last one gets no tools, so a run always ends in an answer.
+const MAX_ROUNDS: usize = 8;
+/// Time the model itself may take. Time spent inside tools (a dose mixes for minutes) is not counted.
+const MODEL_BUDGET: Duration = Duration::from_secs(120);
+/// An alert that has not changed wakes the Brain less and less often, up to this gap.
+const MAX_WAKE_GAP_MIN: i64 = 360;
+
 pub fn default_playbook_md() -> String {
-    r#"# Xylem Grower Playbook
+    PLAYBOOK.trim().to_string()
+}
 
-## Law 1 — Never Starve the Plants
-Weak feed EC or mild pH drift never kills plants in a single day; **drought does**.
-Only 3 things justify halting irrigation:
-1. Human turned the Room Master Switch OFF.
-2. Physical hardware fault (wet leak sensor, welded-open valve, or verified empty tank float).
-3. Active manual hold switch (tank refill/dosing — escalate if stuck ON > 35–45 min).
-
-## Law 2 — Diagnose Before Steering (Strict Order)
-Always work in this order before recommending or making any steering move:
-1. **Interlocks, Holds & Tank Feed:** Is a hold switch stuck ON? Is the tank physically empty vs a drifting virtual level sensor?
-2. **Hardware & Probes:** Check for flat/stuck traces, primary vs backup probe mismatch, channeling (runoff % spikes while VWC barely climbs), or a cross-zone under-drinker (< 40% of room median delivery).
-3. **Climate:** VPD, leaf/air temp, humidity, and actual lights-on/off schedule.
-4. **Steering:** Make small, slow, reversible moves and judge over a full photoperiod. Never trade a safety guard for a target number.
-
-## Law 3 — Multi-Part Chemistry & Empty-Jug Forensics
-- **ALWAYS call `get_ha_history` first** (6–24 h) on feed EC, feed pH, backup probes, and dosing pumps BEFORE diagnosing low EC or dosing anything.
-- **Empty Bloom / Core Jug Rule:** If Core raised EC normally during batch fill and Bloom added `+0.0` (or vice versa), that jug is empty or air-locked. **NEVER blindly dose Core** (causes Ca/N toxicity). Keep watering on the weak batch, alert the grower to swap the empty jug, and dose *only* the missing part once verified.
-- **Athena Pro Line Mixing Sequence:** Balance (potassium silicate, raises pH) goes FIRST and premixes before Core (calcium nitrate) to prevent precipitation. Separate Core and Bloom mixing. Never inject any chemical when recirculation pump watts `< mix_min_watts`.
-- **Dual-Probe Cross-Check:** Compare primary vs backup pH/EC probes before dosing pH. If they diverge by **> 0.3 pH**, do NOT dose — alert the grower to clean/calibrate probes.
-- **Finish / Fade Stage:** Lower feed EC and replacing Core with Fade are intentional in Finish (W8–9+).
-
-## Law 4 — Athena P1 / P2 / P3 Matrix & Substrates
-Formula: `shot_ml = media_litres * 1000 * (shot_pct / 100)`
-
-| Stage | Mode | P1 Shot & Spacing | P2 Maintenance | P3 Cutoff | Target Overnight DB | Runoff | Pore EC |
-|---|---|---|---|---|---|---|---|
-| **Veg** | Vegetative | 2–3% · 15 min | Every 3–4% DB | 2 h | 15–20% | 10–15% | 3.0–5.0 |
-| **Stretch (W1–3)** | Generative | 4–6% · 25 min | Off / minimal | 4–5 h | 30–45% | 1–5% | 5.0–8.0+ |
-| **Bulk (W4–7)** | Vegetative | 3% · 20 min | Every 3–5% DB | 2–3 h | 15–25% | 8–15% | 3.5–6.0 |
-| **Finish (W8–9+)** | Generative / Fade | 3–4% · 25 min | Off | 4–5 h | 30–45% | 1–7% | Taper / Fade |
-
-- **Rockwool (8.3 L slabs):** Field capacity ~50–65% VWC; tolerates 25–45% relative overnight dryback. Watch for channeling/dry core. Late flower RH 45–55% (max 58%).
-- **Coco:** Smaller, more frequent shots; keep overnight drybacks around 15–30%.
-
-## Law 5 — Symptom → Diagnosis Quick Table
-- **High EC spike right after morning P1 #1:** Often a salt front passing the probe — wait for 2 P1 shots before cutting EC.
-- **Runoff high while VWC barely climbs:** Channeling / hydrophobic dry core — shorten shot size or tighten spacing.
-- **One row < 40% of sibling median:** Clogged dripper/filter, kinked line, or stuck-closed valve.
-- **Hold switch ON > 35 min with idle doser:** Zombie hold from aborted script — verify pumps are idle before clearing.
-- **Sump pump drawing power > 30 min continuously:** Stuck float switch or failed check valve — alert immediately.
-- **Virtual tank % disagrees with physical float:** Trust the physical float switch (`binary_sensor`), not pump-runtime estimates.
-
-## Law 6 — Tool & Autonomy Discipline
-- Read the room dossier and HA Recorder history before taking or proposing any action.
-- Cite exact entity IDs, readings, and timestamps in your diagnosis.
-- Keep responses concise, direct, and actionable for the grower.
-"#
-    .trim()
-    .to_string()
+/// True for text a grower never changed: blank, or word for word a playbook Xylem shipped.
+/// Those follow the current playbook. Anything a grower edited is theirs and is kept.
+pub fn is_shipped_playbook(text: &str) -> bool {
+    let norm = |t: &str| t.replace("\r\n", "\n").trim().to_string();
+    let text = norm(text);
+    text.is_empty() || text == norm(PLAYBOOK) || OLD_PLAYBOOKS.iter().any(|p| text == norm(p))
 }
 
 pub struct BrainEngine {
     http: reqwest::Client,
     in_flight: Mutex<HashSet<String>>,
-    last_wake: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// Per alert set: when it last woke the Brain, and how many times in a row.
+    last_wake: Mutex<HashMap<String, (DateTime<Utc>, u32)>>,
 }
 
 impl BrainEngine {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(90))
             .build()
             .expect("building brain HTTP client");
         Self {
@@ -133,7 +102,7 @@ impl BrainEngine {
         {
             cfg.api_key = k;
         }
-        if cfg.playbook_md.trim().is_empty() {
+        if is_shipped_playbook(&cfg.playbook_md) {
             cfg.playbook_md = default_playbook_md();
         }
         if cfg.provider != "anthropic" && cfg.provider != "openai_compatible" {
@@ -144,14 +113,29 @@ impl BrainEngine {
 
     pub async fn should_wake(&self, key: &str, debounce_min: u32, now: DateTime<Utc>) -> bool {
         let mut last = self.last_wake.lock().await;
-        let min_gap = chrono::Duration::minutes(debounce_min.max(1) as i64);
-        if let Some(&prev) = last.get(key)
-            && (now - prev) < min_gap
-        {
+        let (prev, wakes) = match last.get(key) {
+            Some(&(prev, wakes)) => (Some(prev), wakes),
+            None => (None, 0),
+        };
+        let first_gap = debounce_min.max(1) as i64;
+        let gap = (first_gap << wakes.saturating_sub(1).min(10))
+            .min(MAX_WAKE_GAP_MIN)
+            .max(first_gap);
+        if prev.is_some_and(|p| now - p < chrono::Duration::minutes(gap)) {
             return false;
         }
-        last.insert(key.to_string(), now);
+        last.insert(key.to_string(), (now, wakes + 1));
         true
+    }
+
+    /// The room has no alerts: the next one starts again at the shortest gap.
+    pub async fn alerts_cleared(&self, room_id: &str) {
+        let prefix = format!("{room_id}:");
+        for (key, (_, wakes)) in self.last_wake.lock().await.iter_mut() {
+            if key.starts_with(&prefix) {
+                *wakes = 1;
+            }
+        }
     }
 
     pub async fn run_agent(
@@ -226,11 +210,18 @@ impl BrainEngine {
             "You are Xylem Frontier Brain, an expert precision-irrigation agronomist and fault-forensics agent.\n\
              {room_ctx}\n\
              Trigger: {trigger}\n\
-             Always inspect live data with `get_room_dossier` and `get_ha_history` before proposing or executing mutating actions.\n\
-             Compiled Rust fuses strictly enforce autonomy mode, shadow mode, pump watt interlocks, dose caps, and HA allowlists.\n\
-             If a tool returns `executed: false`, clearly explain what you proposed and why it was gated.\n\n\
-             ---\n{}",
-            cfg.playbook_md
+             Read live data with `get_room_dossier` and `get_ha_history` before you propose or do anything.\n\
+             The built-in limits (autonomy, shadow, pump power check, dose caps, allowlist) always apply. `executed: false` means it did not happen.\n\n\
+             ---\n{}{}",
+            cfg.playbook_md,
+            if cfg.site_notes_md.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\n---\n# Site notes\nFrom this site's grower. Where they disagree with the playbook, they win, except on safety.\n\n{}",
+                    cfg.site_notes_md.trim()
+                )
+            }
         );
 
         let mut tool_logs = Vec::new();
@@ -295,21 +286,18 @@ impl BrainEngine {
             "content": user_message,
         })];
         let mut final_text = String::new();
+        let mut tool_time = Duration::ZERO;
 
-        for _round in 0..6 {
-            if started.elapsed() > Duration::from_secs(60) {
-                return Ok(if final_text.is_empty() {
-                    "Stopped after 60s time budget; see tool calls above.".into()
-                } else {
-                    final_text
-                });
-            }
+        for round in 1..=MAX_ROUNDS {
+            let last_round =
+                round == MAX_ROUNDS || started.elapsed().saturating_sub(tool_time) > MODEL_BUDGET;
 
             let body = json!({
                 "model": cfg.model,
-                "max_tokens": 1600,
+                "max_tokens": 4000,
                 "system": system_prompt,
                 "tools": tools,
+                "tool_choice": { "type": if last_round { "none" } else { "auto" } },
                 "messages": messages,
             });
             let resp = self
@@ -325,7 +313,7 @@ impl BrainEngine {
                 let text = resp.text().await.unwrap_or_default();
                 bail!("Anthropic API returned {code}: {text}");
             }
-            let payload: Value = resp.json().await?;
+            let payload = read_json(resp).await?;
             let content = payload
                 .get("content")
                 .and_then(|v| v.as_array())
@@ -352,7 +340,7 @@ impl BrainEngine {
                 .get("stop_reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if tool_uses.is_empty() || stop_reason != "tool_use" {
+            if last_round || tool_uses.is_empty() || stop_reason != "tool_use" {
                 return Ok(if final_text.is_empty() {
                     "No text diagnosis returned.".into()
                 } else {
@@ -374,7 +362,9 @@ impl BrainEngine {
                     .unwrap_or("")
                     .to_string();
                 let input = tu.get("input").cloned().unwrap_or_else(|| json!({}));
+                let tool_started = Instant::now();
                 let (output, executed) = execute_tool(state, &name, &input).await;
+                tool_time += tool_started.elapsed();
                 tool_logs.push(BrainToolCallLog {
                     tool: name,
                     input,
@@ -391,7 +381,7 @@ impl BrainEngine {
         }
 
         Ok(if final_text.is_empty() {
-            "Reached maximum 6 tool-calling rounds.".into()
+            "The model used every round without giving an answer.".into()
         } else {
             final_text
         })
@@ -418,21 +408,19 @@ impl BrainEngine {
             json!({ "role": "user", "content": user_message }),
         ];
         let mut final_text = String::new();
+        let mut tool_time = Duration::ZERO;
 
-        for _round in 0..6 {
-            if started.elapsed() > Duration::from_secs(60) {
-                return Ok(if final_text.is_empty() {
-                    "Stopped after 60s time budget; see tool calls above.".into()
-                } else {
-                    final_text
-                });
-            }
+        for round in 1..=MAX_ROUNDS {
+            let last_round =
+                round == MAX_ROUNDS || started.elapsed().saturating_sub(tool_time) > MODEL_BUDGET;
 
             let body = json!({
                 "model": cfg.model,
                 "messages": messages,
                 "tools": tools,
-                "tool_choice": "auto",
+                "tool_choice": if last_round { "none" } else { "auto" },
+                // Some gateways stream unless told not to, and a stream cannot be read as JSON.
+                "stream": false,
             });
             let resp = self
                 .http
@@ -446,7 +434,7 @@ impl BrainEngine {
                 let text = resp.text().await.unwrap_or_default();
                 bail!("OpenAI-compatible API returned {code}: {text}");
             }
-            let payload: Value = resp.json().await?;
+            let payload = read_json(resp).await?;
             let Some(msg) = payload
                 .get("choices")
                 .and_then(|v| v.as_array())
@@ -467,7 +455,7 @@ impl BrainEngine {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            if tool_calls.is_empty() {
+            if last_round || tool_calls.is_empty() {
                 return Ok(if final_text.is_empty() {
                     "No text diagnosis returned.".into()
                 } else {
@@ -493,7 +481,9 @@ impl BrainEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("{}");
                 let input: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                let tool_started = Instant::now();
                 let (output, executed) = execute_tool(state, &name, &input).await;
+                tool_time += tool_started.elapsed();
                 tool_logs.push(BrainToolCallLog {
                     tool: name,
                     input,
@@ -509,11 +499,68 @@ impl BrainEngine {
         }
 
         Ok(if final_text.is_empty() {
-            "Reached maximum 6 tool-calling rounds.".into()
+            "The model used every round without giving an answer.".into()
         } else {
             final_text
         })
     }
+}
+
+/// Reads a model reply, and says what came back when it is not JSON.
+async fn read_json(resp: reqwest::Response) -> Result<Value> {
+    let text = resp.text().await?;
+    serde_json::from_str(&text).map_err(|e| {
+        let start: String = text.chars().take(200).collect();
+        anyhow::anyhow!("The AI endpoint did not reply with JSON ({e}). It sent: {start}")
+    })
+}
+
+/// What the Brain is told about a room: the live view without the simulated curve and old tool logs,
+/// plus the local clock, each row's dryback in both units, and what has been dosed today.
+fn dossier(room: RoomLiveView, doses_today_ml: &BTreeMap<String, f64>) -> Value {
+    let previous = room.latest_brain_run.as_ref().map(|r| {
+        json!({
+            "at": r.created_at, "trigger": r.trigger,
+            "autonomy": r.autonomy, "diagnosis": r.diagnosis,
+        })
+    });
+    let below_peak: Vec<Value> = room
+        .zones
+        .iter()
+        .map(|z| match (z.runtime.peak_vwc_today, z.vwc) {
+            (Some(peak), Some(vwc)) if peak > 1.0 => json!({
+                "points": round2(peak - vwc),
+                "relative_pct": round2((peak - vwc) / peak * 100.0),
+            }),
+            _ => Value::Null,
+        })
+        .collect();
+
+    let mut v = serde_json::to_value(room).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("preview");
+        o.remove("latest_brain_run");
+        o.insert("previous_diagnosis".into(), json!(previous));
+        o.insert("doses_today_ml".into(), json!(doses_today_ml));
+        let now = Local::now();
+        o.insert(
+            "now".into(),
+            json!({
+                "local_time": now.format("%Y-%m-%d %H:%M").to_string(),
+                "utc_offset": now.format("%:z").to_string(),
+            }),
+        );
+    }
+    if let Some(zones) = v.get_mut("zones").and_then(Value::as_array_mut) {
+        for (zone, below) in zones.iter_mut().zip(below_peak) {
+            zone["below_todays_peak"] = below;
+        }
+    }
+    v
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
 }
 
 fn tool_definitions() -> Vec<Value> {
@@ -599,7 +646,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ha_action",
-            "description": "Operate an allowlisted recovery entity on the room (hold_switches, refill_action, fill_valve, or sensor_node_restarts). Strictly rejected for any other entity even in Autopilot.",
+            "description": "Operate one of the room's own recovery entities: hold_switches and fill_valve (turn_off only), refill_action, or sensor_node_restarts. Anything else is rejected. Autopilot only.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -677,6 +724,18 @@ pub fn is_entity_allowlisted_for_room(room: &RoomConfig, entity_id: &str) -> boo
     false
 }
 
+/// A fill valve left open floods the room and a hold left on starves it. The Brain has no timer to
+/// come back and undo either, so it may only turn them off.
+fn is_off_only(room: &RoomConfig, entity_id: &str) -> bool {
+    let target = entity_id.trim();
+    room.chemistry.fill_valve.as_deref().map(str::trim) == Some(target)
+        || room
+            .hard_stops
+            .hold_switches
+            .iter()
+            .any(|h| h.trim() == target)
+}
+
 /// Executes one tool call through compiled Rust safety, autonomy, shadow, and allowlist guards.
 /// Returns `(output_json, executed_flag)`.
 pub async fn execute_tool(state: &Arc<AppState>, name: &str, input: &Value) -> (Value, bool) {
@@ -685,7 +744,21 @@ pub async fn execute_tool(state: &Arc<AppState>, name: &str, input: &Value) -> (
             let room_id = input.get("room_id").and_then(|v| v.as_str()).unwrap_or("");
             let snap = state.build_snapshot().await;
             if let Some(room) = snap.rooms.into_iter().find(|r| r.config.id == room_id) {
-                (json!({ "ok": true, "room": room }), true)
+                let doses_today_ml = {
+                    let rooms = state.rooms.read().await;
+                    rooms
+                        .get(room_id)
+                        .filter(|mr| {
+                            mr.runtime.daily_dose_day_key
+                                == engine::now_photoperiod(&mr.config).grow_day_key
+                        })
+                        .map(|mr| mr.runtime.daily_dosed_ml.clone())
+                        .unwrap_or_default()
+                };
+                (
+                    json!({ "ok": true, "room": dossier(room, &doses_today_ml) }),
+                    true,
+                )
             } else {
                 (
                     json!({ "ok": false, "error": format!("Room '{room_id}' not found") }),
@@ -1053,6 +1126,15 @@ pub async fn execute_tool(state: &Arc<AppState>, name: &str, input: &Value) -> (
                     false,
                 );
             }
+            if action != "turn_off" && is_off_only(&room_cfg, eid) {
+                return (
+                    json!({
+                        "executed": false,
+                        "error": format!("'{eid}' can only be turned off: nothing would turn it back off later")
+                    }),
+                    false,
+                );
+            }
             if eff_shadow || room_cfg.autonomy != AutonomyMode::Autopilot {
                 return (
                     json!({
@@ -1167,7 +1249,6 @@ mod tests {
     use crate::ha::{DemoHaClient, HaBackend};
     use crate::safety::SafetyMonitor;
     use crate::server::ManagedRoom;
-    use std::collections::BTreeMap;
     use tokio::sync::{RwLock, broadcast};
 
     async fn test_app_state(autonomy: AutonomyMode, shadow: bool) -> Arc<AppState> {
@@ -1299,6 +1380,160 @@ mod tests {
         .await;
         assert!(!ex);
         assert!(out["error"].as_str().unwrap().contains("allowlist"));
+    }
+
+    #[test]
+    fn an_unedited_old_playbook_is_replaced_and_an_edited_one_is_kept() {
+        let store = Store::open(":memory:").unwrap();
+        let load_with = |text: &str| {
+            let cfg = BrainConfig {
+                playbook_md: text.into(),
+                ..BrainConfig::default()
+            };
+            store.set_setting(BRAIN_CONFIG_KEY, &cfg).unwrap();
+            BrainEngine::load_config(&store).playbook_md
+        };
+        for old in OLD_PLAYBOOKS {
+            assert_eq!(load_with(old), default_playbook_md());
+            assert_eq!(load_with(&old.replace('\n', "\r\n")), default_playbook_md());
+            let edited = format!("{old}\nMy own rule.");
+            assert_eq!(load_with(&edited), edited);
+        }
+        assert_eq!(load_with(""), default_playbook_md());
+    }
+
+    #[test]
+    fn the_playbook_names_every_alert_and_only_real_settings() {
+        let playbook = default_playbook_md();
+        let safety = include_str!("safety.rs");
+        for code in safety.split("code: \"").skip(1) {
+            let code = code.split('"').next().unwrap();
+            assert!(playbook.contains(&format!("`{code}`")), "{code} is missing");
+        }
+        let schema = serde_json::to_string(&tool_definitions()).unwrap();
+        for lever in [
+            "p1_delay_min",
+            "p1_interval_min",
+            "p1_max_shots",
+            "p2_trigger_db_pct",
+            "p3_cutoff_min",
+            "emergency_vwc_floor",
+        ] {
+            assert!(playbook.contains(&format!("`{lever}`")) && schema.contains(lever));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_alert_wakes_less_often_until_it_clears() {
+        let brain = BrainEngine::new();
+        let start = Utc::now();
+        let mut wakes = Vec::new();
+        for min in 0..(24 * 60) {
+            let now = start + chrono::Duration::minutes(min);
+            if brain.should_wake("f1:VWC_OFFLINE", 15, now).await {
+                wakes.push(min);
+            }
+        }
+        assert_eq!(wakes, [0, 15, 45, 105, 225, 465, 825, 1185]);
+
+        // A different alert is new, so it is not held back.
+        let now = start + chrono::Duration::minutes(1186);
+        assert!(brain.should_wake("f1:LOW_TANK", 15, now).await);
+        // After a clear spell the first alert is back to the short gap.
+        brain.alerts_cleared("f1").await;
+        let now = start + chrono::Duration::minutes(1201);
+        assert!(brain.should_wake("f1:VWC_OFFLINE", 15, now).await);
+    }
+
+    #[tokio::test]
+    async fn dossier_drops_the_simulation_and_adds_clock_and_dryback() {
+        let st = test_app_state(AutonomyMode::Observe, true).await;
+        st.store
+            .record_brain_run(Some("f2"), "user_chat", "observe", "All good.", &[])
+            .unwrap();
+        let (out, ok) = execute_tool(&st, "get_room_dossier", &json!({ "room_id": "f2" })).await;
+        assert!(ok);
+        let room = &out["room"];
+        assert!(room.get("preview").is_none() && room.get("latest_brain_run").is_none());
+        assert_eq!(room["previous_diagnosis"]["diagnosis"], "All good.");
+        assert!(room["previous_diagnosis"].get("tools").is_none());
+        assert!(room["now"]["local_time"].is_string() && room["now"]["utc_offset"].is_string());
+        assert!(room["zones"][0].get("below_todays_peak").is_some());
+    }
+
+    #[tokio::test]
+    async fn holds_and_fill_valves_can_only_be_turned_off() {
+        let st = test_app_state(AutonomyMode::Autopilot, false).await;
+        let fill = "switch.test_fill_valve";
+        st.rooms
+            .write()
+            .await
+            .get_mut("f2")
+            .unwrap()
+            .config
+            .chemistry
+            .fill_valve = Some(fill.into());
+        let hold = "input_boolean.f2_dosing_hold";
+        for (entity, action) in [(fill, "turn_on"), (fill, "trigger"), (hold, "turn_on")] {
+            let input =
+                json!({ "room_id": "f2", "entity_id": entity, "action": action, "reason": "t" });
+            let (out, ex) = execute_tool(&st, "ha_action", &input).await;
+            assert!(!ex, "{action} {entity}");
+            assert!(
+                out["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only be turned off")
+            );
+        }
+        let input =
+            json!({ "room_id": "f2", "entity_id": hold, "action": "turn_off", "reason": "t" });
+        assert!(execute_tool(&st, "ha_action", &input).await.1);
+    }
+
+    /// A stand-in AI endpoint that, like some gateways, streams unless `stream` is false. It keeps
+    /// asking for tools until it is told it may not.
+    #[tokio::test]
+    async fn openai_run_asks_for_plain_json_and_always_ends_in_an_answer() {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                if body["stream"] != false {
+                    return "data: {}\n\ndata: [DONE]\n".into_response();
+                }
+                let message = if body["tool_choice"] == "none" {
+                    let system = body["messages"][0]["content"].as_str().unwrap();
+                    json!({ "role": "assistant", "content": format!("notes seen: {}", system.contains("Row 3 reads low")) })
+                } else {
+                    json!({ "role": "assistant", "content": null, "tool_calls": [{
+                        "id": "1", "type": "function",
+                        "function": { "name": "get_room_dossier", "arguments": "{\"room_id\":\"f2\"}" }
+                    }]})
+                };
+                Json(json!({ "choices": [{ "message": message }] })).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let st = test_app_state(AutonomyMode::Observe, true).await;
+        let cfg = BrainConfig {
+            provider: "openai_compatible".into(),
+            api_key: "k".into(),
+            base_url,
+            site_notes_md: "Row 3 reads low.".into(),
+            ..BrainConfig::default()
+        };
+        st.store.set_setting(BRAIN_CONFIG_KEY, &cfg).unwrap();
+        let run = st
+            .brain
+            .run_agent(&st, Some("f2"), "user_chat", "check")
+            .await
+            .unwrap();
+        assert_eq!(run.diagnosis, "notes seen: true");
+        assert_eq!(run.tools.len(), MAX_ROUNDS - 1);
     }
 
     #[test]

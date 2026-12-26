@@ -595,6 +595,9 @@ pub struct BrainConfig {
     pub base_url: String,
     #[serde(default = "crate::brain::default_playbook_md")]
     pub playbook_md: String,
+    /// What is true for this site only. Kept apart from the playbook so updates never touch it.
+    #[serde(default)]
+    pub site_notes_md: String,
     #[serde(default = "default_true")]
     pub wake_on_alerts: bool,
     #[serde(default = "default_wake_debounce_min")]
@@ -610,6 +613,7 @@ impl Default for BrainConfig {
             model: default_brain_model(),
             base_url: String::new(),
             playbook_md: crate::brain::default_playbook_md(),
+            site_notes_md: String::new(),
             wake_on_alerts: true,
             wake_debounce_min: default_wake_debounce_min(),
         }
@@ -641,6 +645,7 @@ impl BrainConfig {
             model: self.model.clone(),
             base_url: self.base_url.clone(),
             playbook_md: self.playbook_md.clone(),
+            site_notes_md: self.site_notes_md.clone(),
             wake_on_alerts: self.wake_on_alerts,
             wake_debounce_min: self.wake_debounce_min,
         }
@@ -657,6 +662,7 @@ pub struct BrainConfigView {
     pub model: String,
     pub base_url: String,
     pub playbook_md: String,
+    pub site_notes_md: String,
     pub wake_on_alerts: bool,
     pub wake_debounce_min: u32,
 }

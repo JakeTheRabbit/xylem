@@ -1,5 +1,5 @@
 name: Xylem
-version: "0.2.0"
+version: "0.2.1"
 slug: xylem
 description: First-principles P1/P2/P3 irrigation controller with a deterministic Rust spinal cord and Frontier AI Brain. Zero Home Assistant helper entities, 3 hard stops, editable Grower Playbook. Starts in shadow + observe mode by default.
 url: https://github.com/JakeTheRabbit/xylem
