@@ -1,0 +1,432 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HaEntityState {
+    pub entity_id: String,
+    pub state: String,
+    #[serde(default)]
+    pub attributes: Value,
+    #[serde(default)]
+    pub last_changed: String,
+    #[serde(default)]
+    pub last_updated: String,
+}
+
+impl HaEntityState {
+    pub fn is_available(&self) -> bool {
+        let s = self.state.trim();
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("unavailable")
+            && !s.eq_ignore_ascii_case("unknown")
+            && !s.eq_ignore_ascii_case("none")
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        if !self.is_available() {
+            return None;
+        }
+        self.state
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    }
+
+    pub fn friendly_name(&self) -> String {
+        self.attributes
+            .get("friendly_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&self.entity_id)
+            .to_string()
+    }
+
+    pub fn unit(&self) -> Option<String> {
+        self.attributes
+            .get("unit_of_measurement")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    #[cfg(test)]
+    pub fn mock(state: &str) -> Self {
+        Self {
+            entity_id: "mock.entity".into(),
+            state: state.into(),
+            attributes: json!({}),
+            last_changed: String::new(),
+            last_updated: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntityPickerItem {
+    pub entity_id: String,
+    pub domain: String,
+    pub friendly_name: String,
+    pub state: String,
+    pub unit: Option<String>,
+}
+
+#[async_trait]
+pub trait HaBackend: Send + Sync {
+    fn mode_label(&self) -> &'static str;
+    async fn fetch_all_states(&self) -> Result<HashMap<String, HaEntityState>>;
+    async fn read_entity(&self, entity_id: &str) -> Result<Option<HaEntityState>>;
+    async fn set_switch(&self, entity_id: &str, on: bool) -> Result<()>;
+    async fn send_notification(
+        &self,
+        service_target: &str,
+        title: &str,
+        message: &str,
+    ) -> Result<()>;
+    async fn list_services(&self) -> Result<Vec<String>>;
+}
+
+pub struct LiveHaClient {
+    base_url: String,
+    token: String,
+    mode: &'static str,
+    http: reqwest::Client,
+}
+
+impl LiveHaClient {
+    pub fn new(base_url: String, token: String, mode: &'static str) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .context("building HTTP client")?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token,
+            mode,
+            http,
+        })
+    }
+
+    pub fn from_env() -> Result<Option<Self>> {
+        if let Ok(url) = std::env::var("XYLEM_HA_URL")
+            && !url.trim().is_empty()
+        {
+            let tok = std::env::var("XYLEM_HA_TOKEN")
+                .context("XYLEM_HA_URL is set, so XYLEM_HA_TOKEN is required")?;
+            return Ok(Some(Self::new(url, tok, "home_assistant_external")?));
+        }
+        if let Ok(sup_tok) = std::env::var("SUPERVISOR_TOKEN")
+            && !sup_tok.trim().is_empty()
+        {
+            return Ok(Some(Self::new(
+                "http://supervisor/core/api".into(),
+                sup_tok,
+                "home_assistant_supervisor",
+            )?));
+        }
+        Ok(None)
+    }
+
+    async fn call_service(&self, domain: &str, service: &str, body: Value) -> Result<()> {
+        let url = format!("{}/services/{}/{}", self.base_url, domain, service);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("POST {domain}.{service}"))?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("HA service {domain}.{service} returned {code}: {text}");
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HaBackend for LiveHaClient {
+    fn mode_label(&self) -> &'static str {
+        self.mode
+    }
+
+    async fn fetch_all_states(&self) -> Result<HashMap<String, HaEntityState>> {
+        let url = format!("{}/states", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("GET /states")?;
+        if !resp.status().is_success() {
+            bail!("HA GET /states returned {}", resp.status());
+        }
+        let list: Vec<HaEntityState> = resp.json().await.context("decoding HA /states")?;
+        Ok(list.into_iter().map(|s| (s.entity_id.clone(), s)).collect())
+    }
+
+    async fn read_entity(&self, entity_id: &str) -> Result<Option<HaEntityState>> {
+        let url = format!("{}/states/{}", self.base_url, entity_id);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .with_context(|| format!("GET /states/{entity_id}"))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            bail!("HA GET /states/{entity_id} returned {}", resp.status());
+        }
+        Ok(Some(resp.json().await?))
+    }
+
+    async fn set_switch(&self, entity_id: &str, on: bool) -> Result<()> {
+        let domain = entity_id.split('.').next().unwrap_or("switch");
+        let (svc_domain, svc_name) = match domain {
+            "switch" => ("switch", if on { "turn_on" } else { "turn_off" }),
+            "input_boolean" => ("input_boolean", if on { "turn_on" } else { "turn_off" }),
+            "valve" => ("valve", if on { "open_valve" } else { "close_valve" }),
+            _ => ("homeassistant", if on { "turn_on" } else { "turn_off" }),
+        };
+        self.call_service(svc_domain, svc_name, json!({ "entity_id": entity_id }))
+            .await
+    }
+
+    /// Supports both `notify/mobile_app_x` (`notify.mobile_app_x`) AND `script/crop_steering_push`
+    /// (`script.crop_steering_push`), so custom push scripts work out of the box.
+    async fn send_notification(
+        &self,
+        service_target: &str,
+        title: &str,
+        message: &str,
+    ) -> Result<()> {
+        let clean = service_target.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let (domain, service) = if let Some((d, s)) = clean.split_once('/') {
+            (d.trim(), s.trim())
+        } else if let Some((d, s)) = clean.split_once('.') {
+            (d.trim(), s.trim())
+        } else {
+            ("notify", clean)
+        };
+
+        if domain == "script" {
+            self.call_service(
+                "script",
+                service,
+                json!({
+                    "title": title,
+                    "message": message,
+                }),
+            )
+            .await
+        } else {
+            self.call_service(
+                domain,
+                service,
+                json!({
+                    "title": title,
+                    "message": message,
+                }),
+            )
+            .await
+        }
+    }
+
+    async fn list_services(&self) -> Result<Vec<String>> {
+        let url = format!("{}/services", self.base_url);
+        let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let arr: Vec<Value> = resp.json().await.unwrap_or_default();
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(dom) = item.get("domain").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if dom != "notify" && dom != "script" {
+                continue;
+            }
+            if let Some(svcs) = item.get("services").and_then(|v| v.as_object()) {
+                for name in svcs.keys() {
+                    if dom == "script"
+                        && (name == "turn_on"
+                            || name == "turn_off"
+                            || name == "reload"
+                            || name == "toggle")
+                    {
+                        continue;
+                    }
+                    out.push(format!("{dom}/{name}"));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+/// Self-contained in-memory Home Assistant simulator used when running locally without HA credentials
+/// and in integration tests.
+pub struct DemoHaClient {
+    pub states: RwLock<HashMap<String, HaEntityState>>,
+    pub notifications: RwLock<Vec<(String, String, String)>>,
+}
+
+impl DemoHaClient {
+    pub fn new_seeded() -> Self {
+        let mut m = HashMap::new();
+        let mut put = |id: &str, st: &str, name: &str, unit: Option<&str>| {
+            let mut attrs = json!({ "friendly_name": name });
+            if let Some(u) = unit {
+                attrs["unit_of_measurement"] = json!(u);
+            }
+            m.insert(
+                id.to_string(),
+                HaEntityState {
+                    entity_id: id.to_string(),
+                    state: st.to_string(),
+                    attributes: attrs,
+                    last_changed: chrono::Utc::now().to_rfc3339(),
+                    last_updated: chrono::Utc::now().to_rfc3339(),
+                },
+            );
+        };
+
+        put(
+            "switch.f2_main_pump",
+            "off",
+            "F2 Main Irrigation Pump",
+            None,
+        );
+        put("switch.f2_mainline", "off", "F2 Mainline Solenoid", None);
+        put("switch.f2_row1", "off", "F2 Row 1 Valve", None);
+        put("switch.f2_row2", "off", "F2 Row 2 Valve", None);
+        put("switch.f2_row3", "off", "F2 Row 3 Valve", None);
+        put("sensor.f2_row1_vwc", "54.2", "F2 Row 1 VWC", Some("%"));
+        put("sensor.f2_row2_vwc", "51.8", "F2 Row 2 VWC", Some("%"));
+        put("sensor.f2_row3_vwc", "49.6", "F2 Row 3 VWC", Some("%"));
+        put(
+            "sensor.f2_row1_ec",
+            "4.2",
+            "F2 Row 1 Pore EC",
+            Some("mS/cm"),
+        );
+        put(
+            "sensor.f2_row2_ec",
+            "4.5",
+            "F2 Row 2 Pore EC",
+            Some("mS/cm"),
+        );
+        put(
+            "sensor.f2_row3_ec",
+            "4.6",
+            "F2 Row 3 Pore EC",
+            Some("mS/cm"),
+        );
+        put("sensor.f2_feed_ec", "2.8", "F2 Feed Tank EC", Some("mS/cm"));
+        put("sensor.f2_feed_ph", "6.05", "F2 Feed Tank pH", Some("pH"));
+        put("sensor.f2_tank_level", "84", "F2 Tank Level", Some("%"));
+        put(
+            "sensor.f2_sump_power",
+            "0.4",
+            "F2 Sump Pump Power",
+            Some("W"),
+        );
+        put(
+            "binary_sensor.f2_tank_low_float",
+            "on",
+            "F2 Tank Float (ON=OK)",
+            None,
+        );
+        put(
+            "binary_sensor.f2_floor_leak",
+            "off",
+            "F2 Floor Leak Sensor",
+            None,
+        );
+        put(
+            "input_boolean.f2_dosing_hold",
+            "off",
+            "F2 Batch Dosing Hold",
+            None,
+        );
+
+        Self {
+            states: RwLock::new(m),
+            notifications: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl HaBackend for DemoHaClient {
+    fn mode_label(&self) -> &'static str {
+        "demo_simulator"
+    }
+
+    async fn fetch_all_states(&self) -> Result<HashMap<String, HaEntityState>> {
+        Ok(self.states.read().await.clone())
+    }
+
+    async fn read_entity(&self, entity_id: &str) -> Result<Option<HaEntityState>> {
+        Ok(self.states.read().await.get(entity_id).cloned())
+    }
+
+    async fn set_switch(&self, entity_id: &str, on: bool) -> Result<()> {
+        let mut map = self.states.write().await;
+        let now = chrono::Utc::now().to_rfc3339();
+        let val = if on { "on" } else { "off" };
+        if let Some(st) = map.get_mut(entity_id) {
+            st.state = val.to_string();
+            st.last_changed = now.clone();
+            st.last_updated = now;
+        } else {
+            map.insert(
+                entity_id.to_string(),
+                HaEntityState {
+                    entity_id: entity_id.to_string(),
+                    state: val.to_string(),
+                    attributes: json!({ "friendly_name": entity_id }),
+                    last_changed: now.clone(),
+                    last_updated: now,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    async fn send_notification(
+        &self,
+        service_target: &str,
+        title: &str,
+        message: &str,
+    ) -> Result<()> {
+        self.notifications.write().await.push((
+            service_target.to_string(),
+            title.to_string(),
+            message.to_string(),
+        ));
+        Ok(())
+    }
+
+    async fn list_services(&self) -> Result<Vec<String>> {
+        Ok(vec![
+            "notify/mobile_app_phone".into(),
+            "script/crop_steering_push".into(),
+        ])
+    }
+}

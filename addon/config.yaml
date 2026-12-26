@@ -1,0 +1,24 @@
+name: Xylem
+version: "0.1.0"
+slug: xylem
+description: First-principles P1/P2/P3 precision irrigation controller. Zero Home Assistant helper entities, 3 hard stops, non-blocking alerts, and 90-second setup. Starts in shadow mode by default.
+url: https://github.com/JakeTheRabbit/xylem
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+homeassistant_api: true
+ingress: true
+ingress_port: 8422
+panel_icon: mdi:sprout
+panel_title: Xylem
+panel_admin: true
+watchdog: http://[HOST]:[PORT:8422]/api/health
+timeout: 60
+options:
+  shadow: true
+  log_level: info
+schema:
+  shadow: bool
+  log_level: list(error|warn|info|debug)
