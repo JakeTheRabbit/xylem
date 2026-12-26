@@ -11,12 +11,13 @@ Irrigation controllers fail when dozens of well-intentioned "if-this-then-that" 
 Xylem enforces three architectural laws:
 
 1. **Home Assistant is an I/O bus, not a state machine.** Xylem creates **0** Home Assistant entities. It reads sensors and switches relays directly over the Home Assistant / Supervisor API, storing each room as a single human-readable JSON document in SQLite.
-2. **Never starve the plants (3 Hard Stops vs. Non-Blocking Alerts).**
-   - **Hard Stops (3 total):**
-     1. Room Master Switch OFF
-     2. Physical Hardware Fault (valve failed to close on readback, floor leak sensor wet, or physical low-tank float tripped)
-     3. Active Manual Hold Switch (e.g., batch tank refill/dosing — alerts your phone if held > 45 minutes)
-   - **Alerts Only (never block watering):** Feed EC drift (e.g., late-flower flush), feed pH drift, sump pump stuck on, or a dead VWC probe **page your phone immediately** while keeping your plants watered. When a VWC probe drops offline, Xylem automatically runs the deterministic timed P1 ramp fallback.
+2. **Never starve the plants — intelligently fix the blocker (`healer.rs`).**
+   Every blocker runs through a deterministic 4-stage pipeline (`DETECT → BOUNDED FIX → VERIFY → WATER`):
+   - **Tank Empty Auto-Refill:** Triggers the room's refill script or fill valve (with a hard `max_fill_min` flood timeout), holds the pump only until the low float clears, and automatically resumes queued shots.
+   - **Zombie Hold Auto-Clear:** If a manual hold switch (e.g., `fill_mode` or a crashed dosing script) stays stuck ON past `zombie_hold_min` (35 min), Xylem automatically turns it off, alerts your phone, and resumes watering.
+   - **Dual-Probe Failover & Bounded Chemistry Remedy:** Automatically fails over from a dead/implausible primary EC/pH probe to a backup probe, fires up to 2 bounded pH micro-doses (with mix wait) or fresh-water dilution for salt spikes, and still delivers survival water inside biological limits (`pH 4.3–7.8`).
+   - **3-Tier VWC Sensor Degradation:** Live zone probe → **Sibling-Row Peer Inference** (steers a row with a dead probe from healthy rows in the same room!) + one-shot ESPHome node reboot → deterministic Timed P1/P2 schedule.
+   - **Actuator Self-Heal & Row Isolation:** 3x open retry (isolating only a dead row so sibling rows keep watering), pump zero-watt relay cycle + backup-pump failover, and rapid solenoid pulse-unseat if a valve reads ON after close.
 3. **90-second human setup, zero AI required.** Pick one of 4 stage presets (**Vegetative**, **Stretch W1–3**, **Bulk W4–7**, **Finish W8–9+**) or drag 6 sliders while watching the live 24-hour VWC & shot preview curve update in real time.
 
 ## Physics & Daily Phases

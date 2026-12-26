@@ -534,6 +534,7 @@ mod tests {
             },
             hard_stops: Default::default(),
             alerts: Default::default(),
+            self_heal: Default::default(),
         }
     }
 

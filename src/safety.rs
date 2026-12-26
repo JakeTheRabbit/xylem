@@ -82,8 +82,18 @@ impl SafetyMonitor {
             }
         }
 
-        // 2c. Physical low-tank float switch (protects pump from running dry; auto-releases when refilled)
-        if let Some(fl) = &room.hard_stops.low_float
+        // 2c. Physical low-tank float switch:
+        //     When Self-Heal has a `refill_action` configured and enabled, `SelfHealer` triggers
+        //     auto-refill and holds shots briefly rather than locking in a HardStop!
+        let self_healing_refill = room.self_heal.enabled
+            && room
+                .self_heal
+                .refill_action
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        if !self_healing_refill
+            && let Some(fl) = &room.hard_stops.low_float
             && !fl.entity.trim().is_empty()
         {
             match ha_states.get(&fl.entity) {
@@ -351,6 +361,7 @@ mod tests {
                 sump_power: None,
                 notify_service: None,
             },
+            self_heal: Default::default(),
         }
     }
 

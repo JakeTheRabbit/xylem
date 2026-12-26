@@ -12,6 +12,7 @@ import {
   Settings2,
   ShieldAlert,
   Sliders,
+  Sparkles,
   Sprout,
   Square,
   Trash2,
@@ -62,6 +63,25 @@ function blankRoomTemplate(): RoomConfig {
       tank_level_sensor: "",
       sump_power: null,
       notify_service: "",
+    },
+    self_heal: {
+      enabled: true,
+      refill_action: "",
+      full_float_entity: "",
+      max_fill_min: 20,
+      auto_clear_zombie_holds: true,
+      zombie_hold_min: 35,
+      backup_feed_ec: "",
+      backup_feed_ph: "",
+      ph_down_action: "",
+      ph_up_action: "",
+      mix_wait_min: 5,
+      toxic_ph_min: 4.3,
+      toxic_ph_max: 7.8,
+      peer_row_vwc_inference: true,
+      sensor_node_restarts: [],
+      pump_power_sensor: "",
+      backup_pump: "",
     },
   };
 }
@@ -123,6 +143,25 @@ function f2QuickTemplate(): RoomConfig {
       tank_level_sensor: "sensor.f2_tank_level",
       sump_power: { entity: "sensor.f2_sump_pump_power", threshold_w: 20, stuck_min: 30 },
       notify_service: "script/crop_steering_push",
+    },
+    self_heal: {
+      enabled: true,
+      refill_action: "script/veg_batch_tank_dose_v2_resilient",
+      full_float_entity: "binary_sensor.veg_tank_full_float_tank_level_full",
+      max_fill_min: 20,
+      auto_clear_zombie_holds: true,
+      zombie_hold_min: 35,
+      backup_feed_ec: "",
+      backup_feed_ph: "sensor.bluelab_guardian_f2_ph",
+      ph_down_action: "",
+      ph_up_action: "",
+      mix_wait_min: 5,
+      toxic_ph_min: 4.3,
+      toxic_ph_max: 7.8,
+      peer_row_vwc_inference: true,
+      sensor_node_restarts: [],
+      pump_power_sensor: "sensor.f1_veg_main_pump_power",
+      backup_pump: "",
     },
   };
 }
@@ -428,6 +467,11 @@ export function App() {
                       <strong className="font-mono text-zinc-200">
                         {activeRoom.feed_ec.toFixed(2)} mS
                       </strong>
+                      {activeRoom.feed_ec_failover && (
+                        <span className="ml-1 rounded bg-cyan-500/20 px-1 py-0.5 font-mono text-[10px] text-cyan-300">
+                          BACKUP
+                        </span>
+                      )}
                     </span>
                   )}
                   {activeRoom.feed_ph != null && (
@@ -436,6 +480,11 @@ export function App() {
                       <strong className="font-mono text-zinc-200">
                         {activeRoom.feed_ph.toFixed(2)}
                       </strong>
+                      {activeRoom.feed_ph_failover && (
+                        <span className="ml-1 rounded bg-cyan-500/20 px-1 py-0.5 font-mono text-[10px] text-cyan-300">
+                          BACKUP
+                        </span>
+                      )}
                     </span>
                   )}
                 </div>
@@ -513,6 +562,17 @@ export function App() {
                       Clear Latched Fault
                     </button>
                   )}
+              </div>
+            )}
+
+            {/* ACTIVE SELF-HEALING REMEDIATION BANNER */}
+            {activeRoom.active_remedy && (
+              <div className="flex items-center gap-2.5 rounded-xl border border-cyan-500/50 bg-cyan-950/30 p-3.5 text-xs text-cyan-100">
+                <Sparkles className="h-4 w-4 shrink-0 text-cyan-400" />
+                <div>
+                  <strong className="font-semibold text-cyan-300">Autonomous Self-Heal Active: </strong>
+                  {activeRoom.active_remedy}
+                </div>
               </div>
             )}
 
@@ -612,7 +672,19 @@ export function App() {
                 >
                   <div>
                     <div className="flex items-center justify-between">
-                      <h3 className="text-sm font-bold">{z.name}</h3>
+                      <div className="flex items-center gap-1.5">
+                        <h3 className="text-sm font-bold">{z.name}</h3>
+                        {z.peer_healed_note && (
+                          <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                            PEER-STEERED
+                          </span>
+                        )}
+                        {z.isolated_fault && (
+                          <span className="rounded bg-red-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-red-300">
+                            ISOLATED
+                          </span>
+                        )}
+                      </div>
                       <span className="font-mono text-[11px] text-zinc-400">
                         {Math.round(z.p1_shot_ml)} mL · {Math.round(z.p1_shot_sec)}s
                       </span>
@@ -755,9 +827,11 @@ export function App() {
                             className={`font-mono text-[10px] font-bold ${
                               ev.severity === "critical"
                                 ? "text-red-400"
-                                : ev.severity === "warning"
-                                  ? "text-amber-300"
-                                  : "text-emerald-400"
+                                : ev.severity === "heal"
+                                  ? "text-cyan-300"
+                                  : ev.severity === "warning"
+                                    ? "text-amber-300"
+                                    : "text-emerald-400"
                             }`}
                           >
                             [{ev.code}]
@@ -1683,6 +1757,219 @@ export function App() {
                     </div>
                   </div>
                 </div>
+              </div>
+            </div>
+
+            {/* STEP 4: AUTONOMOUS SELF-HEALING PLAYBOOKS */}
+            <div className="rounded-xl border border-cyan-500/30 bg-zinc-900/60 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-bold tracking-wider text-cyan-300 uppercase">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Step 4 · Autonomous Self-Healing Playbooks (Fix Blockers Automatically)
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                    Instead of halting on an empty tank, zombie hold, drifted probe, or dead VWC
+                    sensor, Xylem executes bounded recovery playbooks so plants never starve.
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 text-xs font-semibold text-cyan-200">
+                  <input
+                    type="checkbox"
+                    checked={setupDraft.self_heal.enabled}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: { ...setupDraft.self_heal, enabled: e.target.checked },
+                      })
+                    }
+                    className="h-4 w-4 accent-cyan-400"
+                  />
+                  Self-Heal Enabled
+                </label>
+              </div>
+
+              <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label className="text-zinc-400">Auto-Refill Script / Fill Valve</label>
+                  <input
+                    list="ha-switches"
+                    placeholder="script/veg_batch_tank_dose_v2_resilient"
+                    value={setupDraft.self_heal.refill_action ?? ""}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          refill_action: e.target.value || null,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-zinc-400">Max Auto-Fill Timeout (min)</label>
+                  <input
+                    type="number"
+                    value={setupDraft.self_heal.max_fill_min}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          max_fill_min: parseInt(e.target.value, 10) || 20,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-zinc-400">Backup Feed pH Probe</label>
+                  <input
+                    list="ha-sensors"
+                    placeholder="sensor.bluelab_guardian_f2_ph"
+                    value={setupDraft.self_heal.backup_feed_ph ?? ""}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          backup_feed_ph: e.target.value || null,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-zinc-400">pH Down Action (Optional, max 2x)</label>
+                  <input
+                    placeholder="script/dose_ph_down"
+                    value={setupDraft.self_heal.ph_down_action ?? ""}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          ph_down_action: e.target.value || null,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-zinc-400">Zombie Hold Auto-Clear (min)</label>
+                  <input
+                    type="number"
+                    value={setupDraft.self_heal.zombie_hold_min}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          zombie_hold_min: parseInt(e.target.value, 10) || 35,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-zinc-400">Pump Power Watts Sensor</label>
+                  <input
+                    list="ha-sensors"
+                    placeholder="sensor.f1_veg_main_pump_power"
+                    value={setupDraft.self_heal.pump_power_sensor ?? ""}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          pump_power_sensor: e.target.value || null,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-zinc-400">Backup Pump Switch (Optional)</label>
+                  <input
+                    list="ha-switches"
+                    placeholder="switch.backup_pump"
+                    value={setupDraft.self_heal.backup_pump ?? ""}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          backup_pump: e.target.value || null,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-zinc-400">ESPHome Restart Entities</label>
+                  <input
+                    placeholder="switch.f2_sdi12_restart"
+                    value={setupDraft.self_heal.sensor_node_restarts.join(", ")}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          sensor_node_restarts: e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-wrap gap-4 text-xs text-zinc-300">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={setupDraft.self_heal.auto_clear_zombie_holds}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          auto_clear_zombie_holds: e.target.checked,
+                        },
+                      })
+                    }
+                    className="h-4 w-4 accent-cyan-400"
+                  />
+                  Auto-clear zombie hold switches stuck ON past timeout
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={setupDraft.self_heal.peer_row_vwc_inference}
+                    onChange={(e) =>
+                      setSetupDraft({
+                        ...setupDraft,
+                        self_heal: {
+                          ...setupDraft.self_heal,
+                          peer_row_vwc_inference: e.target.checked,
+                        },
+                      })
+                    }
+                    className="h-4 w-4 accent-cyan-400"
+                  />
+                  Steer a row with an offline VWC probe from healthy sibling rows
+                </label>
               </div>
             </div>
 

@@ -1,6 +1,7 @@
 mod actuator;
 mod engine;
 mod ha;
+mod healer;
 mod model;
 mod safety;
 mod server;
@@ -19,9 +20,11 @@ use tracing::{info, warn};
 
 use crate::actuator::Actuator;
 use crate::ha::{DemoHaClient, HaBackend, LiveHaClient};
+use crate::healer::SelfHealer;
 use crate::model::{
     AlertsOnlyConfig, AthenaStrategy, BandAlertConfig, FloatSwitchConfig, HardStopsConfig,
-    HardwareConfig, RoomConfig, RoomRuntimeState, StagePreset, SumpAlertConfig, ZoneConfig,
+    HardwareConfig, RoomConfig, RoomRuntimeState, SelfHealConfig, StagePreset, SumpAlertConfig,
+    ZoneConfig,
 };
 use crate::safety::SafetyMonitor;
 use crate::server::{AppState, ManagedRoom, build_router};
@@ -114,6 +117,7 @@ async fn main() -> Result<()> {
                 last_evals: BTreeMap::new(),
                 last_hard_stop: None,
                 last_alerts: Vec::new(),
+                last_remedy: None,
             },
         );
     }
@@ -125,6 +129,7 @@ async fn main() -> Result<()> {
         ha,
         actuator: Arc::new(Actuator::new()),
         safety: Mutex::new(SafetyMonitor::default()),
+        healer: Mutex::new(SelfHealer::default()),
         rooms: RwLock::new(rooms_map),
         ha_states: RwLock::new(Default::default()),
         tx,
@@ -260,6 +265,11 @@ fn seed_demo_room() -> RoomConfig {
                 stuck_min: 30,
             }),
             notify_service: Some("script/crop_steering_push".into()),
+        },
+        self_heal: SelfHealConfig {
+            enabled: true,
+            refill_action: Some("script.f2_auto_refill".into()),
+            ..Default::default()
         },
     }
 }

@@ -65,6 +65,26 @@ export interface AlertsOnlyConfig {
   notify_service?: string | null;
 }
 
+export interface SelfHealConfig {
+  enabled: boolean;
+  refill_action?: string | null;
+  full_float_entity?: string | null;
+  max_fill_min: number;
+  auto_clear_zombie_holds: boolean;
+  zombie_hold_min: number;
+  backup_feed_ec?: string | null;
+  backup_feed_ph?: string | null;
+  ph_down_action?: string | null;
+  ph_up_action?: string | null;
+  mix_wait_min: number;
+  toxic_ph_min: number;
+  toxic_ph_max: number;
+  peer_row_vwc_inference: boolean;
+  sensor_node_restarts: string[];
+  pump_power_sensor?: string | null;
+  backup_pump?: string | null;
+}
+
 export interface RoomConfig {
   id: string;
   name: string;
@@ -78,6 +98,7 @@ export interface RoomConfig {
   hardware: HardwareConfig;
   hard_stops: HardStopsConfig;
   alerts: AlertsOnlyConfig;
+  self_heal: SelfHealConfig;
 }
 
 export type HardStop =
@@ -136,6 +157,8 @@ export interface ZoneLiveView {
   vwc?: number | null;
   ec?: number | null;
   sensor_status: { kind: "unmapped" } | { kind: "live"; detail: number } | { kind: "offline"; detail: string };
+  peer_healed_note?: string | null;
+  isolated_fault?: string | null;
   eval?: ZoneEvaluation | null;
   runtime: ZoneRuntimeState;
   p1_shot_ml: number;
@@ -199,10 +222,13 @@ export interface RoomLiveView {
   config: RoomConfig;
   effective_shadow: boolean;
   hard_stop?: HardStop | null;
+  active_remedy?: string | null;
   alerts: ActiveAlert[];
   active_shot?: ActiveShotInfo | null;
   feed_ec?: number | null;
+  feed_ec_failover: boolean;
   feed_ph?: number | null;
+  feed_ph_failover: boolean;
   tank_level_pct?: number | null;
   zones: ZoneLiveView[];
   preview: CurvePreview;

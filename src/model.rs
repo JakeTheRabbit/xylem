@@ -225,6 +225,101 @@ pub struct AlertsOnlyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfHealConfig {
+    /// Master toggle for autonomous remediation playbooks (default: true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Script, button, or fill-valve switch triggered automatically when low-tank float trips.
+    #[serde(default)]
+    pub refill_action: Option<String>,
+    /// Optional full-tank float to close a raw fill valve early.
+    #[serde(default)]
+    pub full_float_entity: Option<String>,
+    /// Hard safety timeout (minutes) on auto-refill before closing valve & escalating.
+    #[serde(default = "default_max_fill_min")]
+    pub max_fill_min: u32,
+    /// Automatically clear a manual hold switch stuck ON past `zombie_hold_min`.
+    #[serde(default = "default_true")]
+    pub auto_clear_zombie_holds: bool,
+    #[serde(default = "default_zombie_hold_min")]
+    pub zombie_hold_min: u32,
+    /// Secondary feed EC sensor for automatic probe failover.
+    #[serde(default)]
+    pub backup_feed_ec: Option<String>,
+    /// Secondary feed pH sensor for automatic probe failover (e.g. Guardian vs inline probe).
+    #[serde(default)]
+    pub backup_feed_ph: Option<String>,
+    /// Optional HA script/switch for bounded pH Down micro-dosing (max 2 tries per tank).
+    #[serde(default)]
+    pub ph_down_action: Option<String>,
+    /// Optional HA script/switch for bounded pH Up micro-dosing (max 2 tries per tank).
+    #[serde(default)]
+    pub ph_up_action: Option<String>,
+    /// Minutes to mix tank after a chemistry correction before re-reading & firing shots.
+    #[serde(default = "default_mix_wait_min")]
+    pub mix_wait_min: u32,
+    /// Biological survival pH floor; inside [toxic_ph_min, toxic_ph_max] Xylem still waters if correction isn't available.
+    #[serde(default = "default_toxic_ph_min")]
+    pub toxic_ph_min: f64,
+    #[serde(default = "default_toxic_ph_max")]
+    pub toxic_ph_max: f64,
+    /// Steer a row whose VWC probe dropped offline from healthy sibling rows in the same room.
+    #[serde(default = "default_true")]
+    pub peer_row_vwc_inference: bool,
+    /// Optional ESPHome restart buttons/switches pulsed once (6h cooldown) when VWC probes drop out.
+    #[serde(default)]
+    pub sensor_node_restarts: Vec<String>,
+    /// Optional pump watts sensor; if < 5W while pump is ON, cycles pump & fails over to `backup_pump`.
+    #[serde(default)]
+    pub pump_power_sensor: Option<String>,
+    #[serde(default)]
+    pub backup_pump: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_max_fill_min() -> u32 {
+    20
+}
+fn default_zombie_hold_min() -> u32 {
+    35
+}
+fn default_mix_wait_min() -> u32 {
+    5
+}
+fn default_toxic_ph_min() -> f64 {
+    4.3
+}
+fn default_toxic_ph_max() -> f64 {
+    7.8
+}
+
+impl Default for SelfHealConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            refill_action: None,
+            full_float_entity: None,
+            max_fill_min: 20,
+            auto_clear_zombie_holds: true,
+            zombie_hold_min: 35,
+            backup_feed_ec: None,
+            backup_feed_ph: None,
+            ph_down_action: None,
+            ph_up_action: None,
+            mix_wait_min: 5,
+            toxic_ph_min: 4.3,
+            toxic_ph_max: 7.8,
+            peer_row_vwc_inference: true,
+            sensor_node_restarts: Vec::new(),
+            pump_power_sensor: None,
+            backup_pump: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomConfig {
     pub id: String,
     pub name: String,
@@ -246,6 +341,8 @@ pub struct RoomConfig {
     pub hard_stops: HardStopsConfig,
     #[serde(default)]
     pub alerts: AlertsOnlyConfig,
+    #[serde(default)]
+    pub self_heal: SelfHealConfig,
 }
 
 impl RoomConfig {
@@ -368,6 +465,9 @@ pub struct ZoneRuntimeState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoomRuntimeState {
     pub latched_fault: Option<String>,
+    /// Per-zone isolated faults (e.g. one row's valve failed to open) so healthy rows keep watering!
+    #[serde(default)]
+    pub isolated_zones: std::collections::BTreeMap<u32, String>,
     pub zones: std::collections::BTreeMap<u32, ZoneRuntimeState>,
 }
 

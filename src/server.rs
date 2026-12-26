@@ -18,11 +18,12 @@ use tracing::{info, warn};
 use crate::actuator::{ActiveShotInfo, Actuator};
 use crate::engine::{self, SensorReading, ZoneEvaluation};
 use crate::ha::{EntityPickerItem, HaBackend, HaEntityState};
+use crate::healer::{HealAction, HealCommand, SelfHealer, resolve_probe, resolve_zone_vwc_healed};
 use crate::model::{
     AthenaStrategy, CurvePreview, Phase, RoomConfig, RoomRuntimeState, StagePreset,
     ZoneRuntimeState, simulate_24h,
 };
-use crate::safety::{ActiveAlert, HardStop, SafetyMonitor, read_zone_vwc};
+use crate::safety::{ActiveAlert, HardStop, SafetyMonitor};
 use crate::store::{EventRecord, SamplePoint, ShotRecord, Store};
 
 #[derive(Embed)]
@@ -35,6 +36,7 @@ pub struct ManagedRoom {
     pub last_evals: BTreeMap<u32, ZoneEvaluation>,
     pub last_hard_stop: Option<HardStop>,
     pub last_alerts: Vec<ActiveAlert>,
+    pub last_remedy: Option<String>,
 }
 
 pub struct AppState {
@@ -43,6 +45,7 @@ pub struct AppState {
     pub ha: Arc<dyn HaBackend>,
     pub actuator: Arc<Actuator>,
     pub safety: Mutex<SafetyMonitor>,
+    pub healer: Mutex<SelfHealer>,
     pub rooms: RwLock<BTreeMap<String, ManagedRoom>>,
     pub ha_states: RwLock<HashMap<String, HaEntityState>>,
     pub tx: broadcast::Sender<String>,
@@ -58,6 +61,8 @@ pub struct ZoneLiveView {
     pub vwc: Option<f64>,
     pub ec: Option<f64>,
     pub sensor_status: SensorReading,
+    pub peer_healed_note: Option<String>,
+    pub isolated_fault: Option<String>,
     pub eval: Option<ZoneEvaluation>,
     pub runtime: ZoneRuntimeState,
     pub p1_shot_ml: f64,
@@ -71,10 +76,13 @@ pub struct RoomLiveView {
     pub config: RoomConfig,
     pub effective_shadow: bool,
     pub hard_stop: Option<HardStop>,
+    pub active_remedy: Option<String>,
     pub alerts: Vec<ActiveAlert>,
     pub active_shot: Option<ActiveShotInfo>,
     pub feed_ec: Option<f64>,
+    pub feed_ec_failover: bool,
     pub feed_ph: Option<f64>,
+    pub feed_ph_failover: bool,
     pub tank_level_pct: Option<f64>,
     pub zones: Vec<ZoneLiveView>,
     pub preview: CurvePreview,
@@ -102,18 +110,20 @@ impl AppState {
         for (id, mr) in rooms_guard.iter() {
             let cfg = &mr.config;
             let active_shot = active_shots.iter().find(|s| &s.room_id == id).cloned();
-            let feed_ec = cfg
-                .alerts
-                .feed_ec
-                .as_ref()
-                .and_then(|b| ha_states.get(&b.entity))
-                .and_then(|s| s.as_f64());
-            let feed_ph = cfg
-                .alerts
-                .feed_ph
-                .as_ref()
-                .and_then(|b| ha_states.get(&b.entity))
-                .and_then(|s| s.as_f64());
+            let resolved_ec = resolve_probe(
+                cfg.alerts.feed_ec.as_ref().map(|b| b.entity.as_str()),
+                cfg.self_heal.backup_feed_ec.as_deref(),
+                0.05,
+                15.0,
+                &ha_states,
+            );
+            let resolved_ph = resolve_probe(
+                cfg.alerts.feed_ph.as_ref().map(|b| b.entity.as_str()),
+                cfg.self_heal.backup_feed_ph.as_deref(),
+                3.0,
+                10.5,
+                &ha_states,
+            );
             let tank_level_pct = cfg
                 .alerts
                 .tank_level_sensor
@@ -123,7 +133,7 @@ impl AppState {
 
             let mut zones = Vec::with_capacity(cfg.hardware.zones.len());
             for z in &cfg.hardware.zones {
-                let reading = read_zone_vwc(z.vwc_sensor.as_deref(), &ha_states);
+                let (reading, peer_note) = resolve_zone_vwc_healed(cfg, z.id, &ha_states);
                 let ec = z
                     .ec_sensor
                     .as_deref()
@@ -139,6 +149,8 @@ impl AppState {
                     vwc: reading.live_vwc(),
                     ec,
                     sensor_status: reading,
+                    peer_healed_note: peer_note,
+                    isolated_fault: mr.runtime.isolated_zones.get(&z.id).cloned(),
                     eval: mr.last_evals.get(&z.id).cloned(),
                     runtime: mr.runtime.zones.get(&z.id).cloned().unwrap_or_default(),
                     p1_shot_ml: cfg.shot_ml(cfg.strategy.p1_shot_pct),
@@ -152,10 +164,13 @@ impl AppState {
                 config: cfg.clone(),
                 effective_shadow: self.global_shadow || cfg.shadow,
                 hard_stop: mr.last_hard_stop.clone(),
+                active_remedy: mr.last_remedy.clone(),
                 alerts: mr.last_alerts.clone(),
                 active_shot,
-                feed_ec,
-                feed_ph,
+                feed_ec: resolved_ec.map(|(v, _)| v),
+                feed_ec_failover: resolved_ec.map(|(_, b)| b).unwrap_or(false),
+                feed_ph: resolved_ph.map(|(v, _)| v),
+                feed_ph_failover: resolved_ph.map(|(_, b)| b).unwrap_or(false),
                 tank_level_pct,
                 zones,
                 preview: simulate_24h(cfg),
@@ -200,16 +215,44 @@ impl AppState {
         let ha_states = self.ha_states.read().await.clone();
         let mut to_spawn = Vec::new();
         let mut outbound_pushes: Vec<(String, String, String)> = Vec::new();
+        let mut heal_commands: Vec<(String, bool, HealAction)> = Vec::new();
 
         {
             let mut rooms = self.rooms.write().await;
             let mut safety = self.safety.lock().await;
+            let mut healer = self.healer.lock().await;
 
             for (room_id, mr) in rooms.iter_mut() {
                 let effective_shadow = self.global_shadow || mr.config.shadow;
                 let prev_fault = mr.runtime.latched_fault.clone();
-                let hard_stop =
+
+                // 1. Run Autonomous Self-Healer BEFORE deciding whether a blocker stops watering!
+                let heal_status =
+                    healer.evaluate_and_heal(&mr.config, &mut mr.runtime, &ha_states, now);
+                for act in &heal_status.actions {
+                    let _ = self
+                        .store
+                        .record_event(room_id, "heal", act.code, &act.description);
+                    if !effective_shadow && let Some(svc) = &mr.config.alerts.notify_service {
+                        outbound_pushes.push((
+                            svc.clone(),
+                            format!("Xylem Self-Heal: {}", mr.config.name),
+                            act.description.clone(),
+                        ));
+                    }
+                    heal_commands.push((room_id.clone(), effective_shadow, act.clone()));
+                }
+
+                let mut hard_stop =
                     safety.check_hard_stop(&mr.config, &mut mr.runtime, &ha_states, now);
+                if hard_stop.is_none()
+                    && let Some(tox_or_timeout) = &heal_status.hard_block
+                {
+                    hard_stop = Some(HardStop::HardwareFault {
+                        reason: tox_or_timeout.clone(),
+                        latched: mr.runtime.latched_fault.is_some(),
+                    });
+                }
 
                 // If a hard stop just latched or activated while a shot is running, cancel immediately
                 if hard_stop.is_some() && self.actuator.is_room_busy(room_id).await {
@@ -253,7 +296,8 @@ impl AppState {
                 let mut queued_for_room = false;
 
                 for z in &mr.config.hardware.zones {
-                    let reading = read_zone_vwc(z.vwc_sensor.as_deref(), &ha_states);
+                    let (reading, peer_note) =
+                        resolve_zone_vwc_healed(&mr.config, z.id, &ha_states);
                     if record_samples {
                         let ec = z
                             .ec_sensor
@@ -273,12 +317,21 @@ impl AppState {
                     let prev_day = z_state.grow_day_key;
                     let mut ev =
                         engine::evaluate_zone(now, clock, &mr.config, z, &reading, z_state);
+                    if let Some(note) = peer_note {
+                        ev.status_line = format!("{} · {note}", ev.status_line);
+                    }
                     if z_state.grow_day_key != prev_day {
                         let _ = self.store.save_runtime(room_id, &mr.runtime);
                     }
 
                     if let Some(stop) = &hard_stop {
                         ev.status_line = stop.summary();
+                        ev.fire = None;
+                    } else if let Some(remedy_wait) = &heal_status.hold_shots_briefly {
+                        ev.status_line = remedy_wait.clone();
+                        ev.fire = None;
+                    } else if let Some(iso_reason) = mr.runtime.isolated_zones.get(&z.id) {
+                        ev.status_line = format!("Isolated: {iso_reason}");
                         ev.fire = None;
                     } else if let Some(req) = ev.fire.clone()
                         && !room_busy
@@ -299,6 +352,23 @@ impl AppState {
 
                 mr.last_hard_stop = hard_stop;
                 mr.last_alerts = alerts;
+                mr.last_remedy = heal_status.active_remedy;
+            }
+        }
+
+        // Execute autonomous self-healing hardware commands outside lock
+        for (room_id, shadow, act) in heal_commands {
+            if shadow {
+                info!(room = %room_id, code = act.code, "[SHADOW SELF-HEAL] {}", act.description);
+                continue;
+            }
+            info!(room = %room_id, code = act.code, "[SELF-HEAL] {}", act.description);
+            let res = match &act.command {
+                HealCommand::SetSwitch { entity, on } => self.ha.set_switch(entity, *on).await,
+                HealCommand::TriggerEntity { entity } => self.ha.trigger_entity(entity).await,
+            };
+            if let Err(e) = res {
+                warn!(room = %room_id, code = act.code, "Self-heal command failed: {e}");
             }
         }
 
@@ -354,6 +424,8 @@ impl AppState {
                 zone_cfg.id,
                 &zone_cfg.name,
                 &room_cfg.hardware.pump,
+                room_cfg.self_heal.backup_pump.as_deref(),
+                room_cfg.self_heal.pump_power_sensor.as_deref(),
                 room_cfg.hardware.mainline.as_deref(),
                 &zone_cfg.valve,
                 phase,
@@ -395,6 +467,26 @@ impl AppState {
         {
             let mut rooms = self.rooms.write().await;
             if let Some(mr) = rooms.get_mut(&room_id) {
+                for note in &outcome.healed_notes {
+                    let _ = self
+                        .store
+                        .record_event(&room_id, "heal", "ACTUATOR_HEALED", note);
+                }
+                if let Some(open_fault) = &outcome.zone_open_fault {
+                    mr.runtime
+                        .isolated_zones
+                        .insert(zone_cfg.id, open_fault.clone());
+                    let _ =
+                        self.store
+                            .record_event(&room_id, "warning", "ZONE_ISOLATED", open_fault);
+                    if !shadow && let Some(svc) = &mr.config.alerts.notify_service {
+                        push_fault = Some((
+                            svc.clone(),
+                            format!("Xylem Zone Isolated: {}", mr.config.name),
+                            open_fault.clone(),
+                        ));
+                    }
+                }
                 if let Some(fault) = &outcome.valve_stuck_fault {
                     mr.runtime.latched_fault = Some(fault.clone());
                     let _ =
@@ -501,6 +593,7 @@ async fn api_put_room(
                 last_evals: BTreeMap::new(),
                 last_hard_stop: None,
                 last_alerts: Vec::new(),
+                last_remedy: None,
             },
         );
     }
@@ -699,12 +792,14 @@ async fn api_clear_fault(
             ));
         };
         mr.runtime.latched_fault = None;
+        mr.runtime.isolated_zones.clear();
+        st.healer.lock().await.reset_room(&id);
         let _ = st.store.save_runtime(&id, &mr.runtime);
         let _ = st.store.record_event(
             &id,
             "info",
             "FAULT_CLEARED",
-            "Operator cleared latched hardware fault",
+            "Operator cleared latched faults and re-enabled isolated zones",
         );
     }
     st.tick_once(false).await;
@@ -754,7 +849,14 @@ async fn api_ha_entities(State(st): State<Arc<AppState>>) -> Json<EntitiesRespon
             let dom = e.entity_id.split('.').next()?.to_string();
             if !matches!(
                 dom.as_str(),
-                "switch" | "valve" | "input_boolean" | "sensor" | "binary_sensor"
+                "switch"
+                    | "valve"
+                    | "input_boolean"
+                    | "sensor"
+                    | "binary_sensor"
+                    | "button"
+                    | "input_button"
+                    | "script"
             ) {
                 return None;
             }
@@ -836,6 +938,7 @@ mod tests {
             ha,
             actuator: Arc::new(Actuator::new()),
             safety: Mutex::new(SafetyMonitor::default()),
+            healer: Mutex::new(SelfHealer::default()),
             rooms: RwLock::new(BTreeMap::new()),
             ha_states: RwLock::new(HashMap::new()),
             tx,

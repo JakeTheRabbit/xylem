@@ -81,6 +81,7 @@ pub trait HaBackend: Send + Sync {
     async fn fetch_all_states(&self) -> Result<HashMap<String, HaEntityState>>;
     async fn read_entity(&self, entity_id: &str) -> Result<Option<HaEntityState>>;
     async fn set_switch(&self, entity_id: &str, on: bool) -> Result<()>;
+    async fn trigger_entity(&self, entity_or_service: &str) -> Result<()>;
     async fn send_notification(
         &self,
         service_target: &str,
@@ -200,6 +201,34 @@ impl HaBackend for LiveHaClient {
         };
         self.call_service(svc_domain, svc_name, json!({ "entity_id": entity_id }))
             .await
+    }
+
+    async fn trigger_entity(&self, entity_or_service: &str) -> Result<()> {
+        let clean = entity_or_service.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        if let Some((dom, svc)) = clean.split_once('/')
+            && dom == "script"
+        {
+            return self.call_service("script", svc, json!({})).await;
+        }
+        let domain = clean.split('.').next().unwrap_or("switch");
+        match domain {
+            "button" => {
+                self.call_service("button", "press", json!({ "entity_id": clean }))
+                    .await
+            }
+            "input_button" => {
+                self.call_service("input_button", "press", json!({ "entity_id": clean }))
+                    .await
+            }
+            "script" => {
+                self.call_service("script", "turn_on", json!({ "entity_id": clean }))
+                    .await
+            }
+            _ => self.set_switch(clean, true).await,
+        }
     }
 
     /// Supports both `notify/mobile_app_x` (`notify.mobile_app_x`) AND `script/crop_steering_push`
@@ -364,6 +393,12 @@ impl DemoHaClient {
             "F2 Batch Dosing Hold",
             None,
         );
+        put(
+            "script.f2_auto_refill",
+            "off",
+            "F2 Auto Tank Refill & Dose",
+            None,
+        );
 
         Self {
             states: RwLock::new(m),
@@ -421,6 +456,10 @@ impl HaBackend for DemoHaClient {
             message.to_string(),
         ));
         Ok(())
+    }
+
+    async fn trigger_entity(&self, entity_or_service: &str) -> Result<()> {
+        self.set_switch(entity_or_service, true).await
     }
 
     async fn list_services(&self) -> Result<Vec<String>> {

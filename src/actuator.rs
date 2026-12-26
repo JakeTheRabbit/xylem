@@ -31,8 +31,10 @@ pub struct ShotOutcome {
     pub actual_duration_s: f64,
     pub target_duration_s: f64,
     pub delivered_ml: f64,
-    pub status: String, // "ok" | "shadow" | "aborted" | "fault"
+    pub status: String, // "ok" | "shadow" | "aborted" | "fault" | "zone_isolated"
     pub valve_stuck_fault: Option<String>,
+    pub zone_open_fault: Option<String>,
+    pub healed_notes: Vec<String>,
 }
 
 /// Coordinates pump locks across all rooms so zones sharing a pump execute sequentially,
@@ -88,6 +90,8 @@ impl Actuator {
         zone_id: u32,
         zone_name: &str,
         pump: &str,
+        backup_pump: Option<&str>,
+        pump_power_sensor: Option<&str>,
         mainline: Option<&str>,
         valve: &str,
         phase: Phase,
@@ -102,6 +106,7 @@ impl Actuator {
     {
         let lock = self.pump_mutex(pump).await;
         let _guard = lock.lock().await;
+        let mut healed_notes = Vec::new();
 
         // Re-check abort condition right after acquiring shared pump mutex
         if let Some(why) = abort_check() {
@@ -112,6 +117,8 @@ impl Actuator {
                 delivered_ml: 0.0,
                 status: format!("cancelled before start ({why})"),
                 valve_stuck_fault: None,
+                zone_open_fault: None,
+                healed_notes,
             };
         }
 
@@ -139,22 +146,51 @@ impl Actuator {
                 delivered_ml: target_ml,
                 status: "shadow".into(),
                 valve_stuck_fault: None,
+                zone_open_fault: None,
+                healed_notes,
             };
         }
 
-        // 1. Open zone valve (+ optional mainline) BEFORE starting pump
-        if let Err(e) = ha.set_switch(valve, true).await {
-            error!(room = room_id, valve, "Failed to open zone valve: {e}");
+        // 1. Open zone valve with 3x self-healing retry (isolates ONLY this zone on persistent failure!)
+        let mut valve_opened = false;
+        let mut last_err = String::new();
+        for attempt in 1..=3 {
+            match ha.set_switch(valve, true).await {
+                Ok(()) => {
+                    valve_opened = true;
+                    if attempt > 1 {
+                        healed_notes.push(format!(
+                            "Valve {valve} opened on retry #{attempt} after transient hiccup"
+                        ));
+                    }
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    tokio::time::sleep(self.valve_settle).await;
+                }
+            }
+        }
+        if !valve_opened {
+            error!(
+                room = room_id,
+                valve, "Failed to open zone valve after 3 attempts: {last_err}"
+            );
             let _ = ha.set_switch(valve, false).await;
             return ShotOutcome {
                 started_at,
                 actual_duration_s: 0.0,
                 target_duration_s: target_s,
                 delivered_ml: 0.0,
-                status: format!("error opening valve: {e}"),
+                status: "zone_isolated".into(),
                 valve_stuck_fault: None,
+                zone_open_fault: Some(format!(
+                    "{zone_name} ({valve}) unreachable after 3 retries — isolated row so healthy rows keep watering"
+                )),
+                healed_notes,
             };
         }
+
         if let Some(ml_valve) = mainline.filter(|s| !s.trim().is_empty())
             && let Err(e) = ha.set_switch(ml_valve, true).await
         {
@@ -168,27 +204,84 @@ impl Actuator {
                 delivered_ml: 0.0,
                 status: format!("error opening mainline: {e}"),
                 valve_stuck_fault: None,
+                zone_open_fault: None,
+                healed_notes,
             };
         }
 
         tokio::time::sleep(self.valve_settle).await;
 
-        // 2. Start pump
-        if let Err(e) = ha.set_switch(pump, true).await {
-            error!(room = room_id, pump, "Failed to start pump: {e}");
-            let _ = ha.set_switch(pump, false).await;
-            if let Some(ml_valve) = mainline.filter(|s| !s.trim().is_empty()) {
-                let _ = ha.set_switch(ml_valve, false).await;
+        // 2. Start pump (with automatic retry & failover to backup_pump if primary fails or draws < 5W!)
+        let mut active_pump = pump.to_string();
+        if let Err(e) = ha.set_switch(&active_pump, true).await {
+            if let Some(bp) = backup_pump.map(str::trim).filter(|s| !s.is_empty())
+                && ha.set_switch(bp, true).await.is_ok()
+            {
+                healed_notes.push(format!(
+                    "Primary pump {pump} failed ({e}) — automatically failed over to backup pump {bp}"
+                ));
+                active_pump = bp.to_string();
+            } else {
+                error!(room = room_id, pump, "Failed to start pump: {e}");
+                let _ = ha.set_switch(&active_pump, false).await;
+                if let Some(ml_valve) = mainline.filter(|s| !s.trim().is_empty()) {
+                    let _ = ha.set_switch(ml_valve, false).await;
+                }
+                let _ = ha.set_switch(valve, false).await;
+                return ShotOutcome {
+                    started_at,
+                    actual_duration_s: 0.0,
+                    target_duration_s: target_s,
+                    delivered_ml: 0.0,
+                    status: format!("error starting pump: {e}"),
+                    valve_stuck_fault: None,
+                    zone_open_fault: None,
+                    healed_notes,
+                };
             }
-            let _ = ha.set_switch(valve, false).await;
-            return ShotOutcome {
-                started_at,
-                actual_duration_s: 0.0,
-                target_duration_s: target_s,
-                delivered_ml: 0.0,
-                status: format!("error starting pump: {e}"),
-                valve_stuck_fault: None,
-            };
+        } else if let Some(pwr_id) = pump_power_sensor.map(str::trim).filter(|s| !s.is_empty()) {
+            // Optional zero-wattage check after settle
+            tokio::time::sleep(self.valve_settle).await;
+            if let Ok(Some(pwr_st)) = ha.read_entity(pwr_id).await
+                && let Some(watts) = pwr_st.as_f64()
+                && watts < 5.0
+            {
+                warn!(
+                    room = room_id,
+                    watts, "Pump switch ON but drawing < 5W — cycling pump"
+                );
+                let _ = ha.set_switch(&active_pump, false).await;
+                tokio::time::sleep(self.valve_settle).await;
+                let _ = ha.set_switch(&active_pump, true).await;
+                tokio::time::sleep(self.valve_settle).await;
+                let still_dead = ha
+                    .read_entity(pwr_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.as_f64())
+                    .map(|w| w < 5.0)
+                    .unwrap_or(false);
+                if still_dead {
+                    if let Some(bp) = backup_pump.map(str::trim).filter(|s| !s.is_empty()) {
+                        let _ = ha.set_switch(&active_pump, false).await;
+                        if ha.set_switch(bp, true).await.is_ok() {
+                            healed_notes.push(format!(
+                                "Primary pump {pump} drew {watts:.1}W — failed over to backup pump {bp}"
+                            ));
+                            active_pump = bp.to_string();
+                        }
+                    } else {
+                        healed_notes.push(format!(
+                            "Pump {pump} cycled after low power ({watts:.1}W) — check breaker if pressure is low"
+                        ));
+                    }
+                } else {
+                    healed_notes.push(format!(
+                        "Pump {pump} drew {watts:.1}W on first try — self-healed by cycling relay"
+                    ));
+                }
+            }
         }
 
         let t0 = Instant::now();
@@ -239,14 +332,14 @@ impl Actuator {
         self.active_shots.write().await.remove(room_id);
 
         // 3. Always stop pump FIRST, then close mainline & zone valve
-        let _ = ha.set_switch(pump, false).await;
+        let _ = ha.set_switch(&active_pump, false).await;
         tokio::time::sleep(self.valve_settle / 2).await;
         if let Some(ml_valve) = mainline.filter(|s| !s.trim().is_empty()) {
             let _ = ha.set_switch(ml_valve, false).await;
         }
         let _ = ha.set_switch(valve, false).await;
 
-        // 4. Read back valve state to guarantee physical closure
+        // 4. Read back valve state: 2 close retries + 1 rapid solenoid pulse-unseat before latching fault!
         tokio::time::sleep(self.valve_settle).await;
         let mut valve_stuck_fault = None;
         if let Ok(Some(st)) = ha.read_entity(valve).await
@@ -254,16 +347,34 @@ impl Actuator {
         {
             warn!(
                 room = room_id,
-                valve, "Valve still reads ON after close — retrying once"
+                valve,
+                "Valve still reads ON after close — attempting self-healing close & solenoid unseat"
             );
             let _ = ha.set_switch(valve, false).await;
             tokio::time::sleep(self.valve_settle).await;
+
+            // If still ON, do 1 rapid ON->OFF unseat pulse (pump is already OFF so zero line pressure!)
+            if let Ok(Some(st_mid)) = ha.read_entity(valve).await
+                && st_mid.state.eq_ignore_ascii_case("on")
+            {
+                let _ = ha.set_switch(valve, true).await;
+                tokio::time::sleep(self.valve_settle / 2).await;
+                let _ = ha.set_switch(valve, false).await;
+                tokio::time::sleep(self.valve_settle).await;
+            }
+
             if let Ok(Some(st2)) = ha.read_entity(valve).await
                 && st2.state.eq_ignore_ascii_case("on")
             {
-                let msg = format!("Valve {valve} failed to close after shot (still reads ON)");
+                let msg = format!(
+                    "Valve {valve} failed to close even after retry & unseat pulse (still reads ON)"
+                );
                 error!(room = room_id, "{msg}");
                 valve_stuck_fault = Some(msg);
+            } else {
+                healed_notes.push(format!(
+                    "Valve {valve} stuck ON initially — self-healed closed via retry/unseat pulse"
+                ));
             }
         }
 
@@ -289,6 +400,8 @@ impl Actuator {
             delivered_ml: (delivered_ml * 10.0).round() / 10.0,
             status,
             valve_stuck_fault,
+            zone_open_fault: None,
+            healed_notes,
         }
     }
 }
@@ -322,6 +435,9 @@ mod tests {
         async fn set_switch(&self, _entity_id: &str, _on: bool) -> anyhow::Result<()> {
             Ok(())
         }
+        async fn trigger_entity(&self, _entity_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn send_notification(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
@@ -344,6 +460,8 @@ mod tests {
                 1,
                 "Row 1",
                 "switch.f2_main_pump",
+                None,
+                None,
                 Some("switch.f2_mainline"),
                 "switch.f2_row1",
                 Phase::P1Ramp,
@@ -382,6 +500,8 @@ mod tests {
                 1,
                 "Row 1",
                 "switch.f2_main_pump",
+                None,
+                None,
                 None,
                 "switch.f2_row1",
                 Phase::P1Ramp,
