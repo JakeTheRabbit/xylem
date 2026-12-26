@@ -90,6 +90,7 @@ pub trait HaBackend: Send + Sync {
         message: &str,
     ) -> Result<()>;
     async fn list_services(&self) -> Result<Vec<String>>;
+    async fn fetch_history(&self, entity_ids: &[String], hours: f64) -> Result<Value>;
 }
 
 pub struct LiveHaClient {
@@ -322,6 +323,114 @@ impl HaBackend for LiveHaClient {
         out.sort();
         Ok(out)
     }
+
+    async fn fetch_history(&self, entity_ids: &[String], hours: f64) -> Result<Value> {
+        let clean_ids: Vec<String> = entity_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(12)
+            .collect();
+        if clean_ids.is_empty() {
+            return Ok(json!({ "window_hours": hours, "entities": {} }));
+        }
+        let clamped_h = hours.clamp(0.25, 72.0);
+        let start = (chrono::Utc::now() - chrono::Duration::seconds((clamped_h * 3600.0) as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let filter = clean_ids.join(",");
+        let url = format!(
+            "{}/history/period/{}?filter_entity_id={}&minimal_response&no_attributes",
+            self.base_url, start, filter
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("GET /history/period")?;
+        if !resp.status().is_success() {
+            bail!("HA GET /history/period returned {}", resp.status());
+        }
+        let series_list: Vec<Vec<Value>> = resp.json().await.unwrap_or_default();
+        let mut out_map = serde_json::Map::new();
+        for series in series_list {
+            let Some(eid) = series
+                .first()
+                .and_then(|v| v.get("entity_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let compact = downsample_history(&series, 48);
+            out_map.insert(eid, Value::Array(compact));
+        }
+        Ok(json!({ "window_hours": clamped_h, "entities": out_map }))
+    }
+}
+
+fn downsample_history(series: &[Value], max_points: usize) -> Vec<Value> {
+    if series.is_empty() {
+        return Vec::new();
+    }
+    let to_pt = |v: &Value| {
+        let t = v
+            .get("last_changed")
+            .or_else(|| v.get("last_updated"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let s = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+        json!({ "t": t, "s": s })
+    };
+    if series.len() <= max_points {
+        return series.iter().map(to_pt).collect();
+    }
+
+    // Preserve first, last, numeric min/max, non-numeric transitions, and evenly spaced samples
+    let mut keep = std::collections::BTreeSet::new();
+    keep.insert(0);
+    keep.insert(series.len() - 1);
+
+    let mut min_pt: Option<(f64, usize)> = None;
+    let mut max_pt: Option<(f64, usize)> = None;
+    let mut prev_state: Option<&str> = None;
+    let mut transitions = Vec::new();
+    for (i, item) in series.iter().enumerate() {
+        let s = item.get("state").and_then(|x| x.as_str()).unwrap_or("");
+        if let Ok(num) = s.parse::<f64>()
+            && num.is_finite()
+        {
+            if min_pt.is_none_or(|(m, _)| num < m) {
+                min_pt = Some((num, i));
+            }
+            if max_pt.is_none_or(|(m, _)| num > m) {
+                max_pt = Some((num, i));
+            }
+        } else if prev_state != Some(s) {
+            transitions.push(i);
+        }
+        prev_state = Some(s);
+    }
+    if let Some((_, i)) = min_pt {
+        keep.insert(i);
+    }
+    if let Some((_, i)) = max_pt {
+        keep.insert(i);
+    }
+    for i in transitions.into_iter().take(max_points / 2) {
+        keep.insert(i);
+    }
+
+    let step = (series.len() as f64) / (max_points as f64);
+    for k in 0..max_points {
+        let idx = ((k as f64) * step).floor() as usize;
+        if idx < series.len() && keep.len() < max_points {
+            keep.insert(idx);
+        }
+    }
+
+    keep.into_iter().map(|i| to_pt(&series[i])).collect()
 }
 
 /// Self-contained in-memory Home Assistant simulator used when running locally without HA credentials
@@ -584,5 +693,58 @@ impl HaBackend for DemoHaClient {
             "notify/mobile_app_phone".into(),
             "script/crop_steering_push".into(),
         ])
+    }
+
+    async fn fetch_history(&self, entity_ids: &[String], hours: f64) -> Result<Value> {
+        let clamped_h = hours.clamp(0.25, 72.0);
+        let now = chrono::Utc::now();
+        let states = self.states.read().await;
+        let mut entities = serde_json::Map::new();
+
+        for raw in entity_ids.iter().take(12) {
+            let eid = raw.trim();
+            if eid.is_empty() {
+                continue;
+            }
+            let current = states
+                .get(eid)
+                .map(|s| s.state.clone())
+                .unwrap_or_else(|| "unknown".into());
+
+            let pts = if eid.contains("feed_ec") {
+                // Realistic batch trace illustrating Core raising EC while Bloom ran empty (+0.0)
+                vec![
+                    json!({ "t": (now - chrono::Duration::minutes(240)).to_rfc3339(), "s": "0.18" }),
+                    json!({ "t": (now - chrono::Duration::minutes(220)).to_rfc3339(), "s": "0.96" }),
+                    json!({ "t": (now - chrono::Duration::minutes(205)).to_rfc3339(), "s": "0.97" }),
+                    json!({ "t": (now - chrono::Duration::minutes(120)).to_rfc3339(), "s": "0.96" }),
+                    json!({ "t": now.to_rfc3339(), "s": current }),
+                ]
+            } else if eid.contains("bloom") && eid.contains("start") {
+                vec![
+                    json!({ "t": (now - chrono::Duration::minutes(210)).to_rfc3339(), "s": (now - chrono::Duration::minutes(210)).to_rfc3339() }),
+                    json!({ "t": now.to_rfc3339(), "s": current }),
+                ]
+            } else if eid.contains("core") && eid.contains("start") {
+                vec![
+                    json!({ "t": (now - chrono::Duration::minutes(225)).to_rfc3339(), "s": (now - chrono::Duration::minutes(225)).to_rfc3339() }),
+                    json!({ "t": now.to_rfc3339(), "s": current }),
+                ]
+            } else if let Ok(v) = current.parse::<f64>() {
+                vec![
+                    json!({ "t": (now - chrono::Duration::minutes((clamped_h * 60.0) as i64)).to_rfc3339(), "s": format!("{:.2}", v + 0.15) }),
+                    json!({ "t": (now - chrono::Duration::minutes((clamped_h * 30.0) as i64)).to_rfc3339(), "s": format!("{:.2}", v + 0.06) }),
+                    json!({ "t": now.to_rfc3339(), "s": current }),
+                ]
+            } else {
+                vec![
+                    json!({ "t": (now - chrono::Duration::minutes((clamped_h * 60.0) as i64)).to_rfc3339(), "s": current }),
+                    json!({ "t": now.to_rfc3339(), "s": current }),
+                ]
+            };
+            entities.insert(eid.to_string(), Value::Array(pts));
+        }
+
+        Ok(json!({ "window_hours": clamped_h, "entities": entities }))
     }
 }

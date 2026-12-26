@@ -1,8 +1,8 @@
 mod actuator;
+mod brain;
 mod chemistry;
 mod engine;
 mod ha;
-mod healer;
 mod model;
 mod safety;
 mod server;
@@ -16,17 +16,18 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use serde_json::json;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::{info, warn};
 
 use crate::actuator::Actuator;
+use crate::brain::BrainEngine;
 use crate::chemistry::ChemistryEngine;
 use crate::ha::{DemoHaClient, HaBackend, LiveHaClient};
-use crate::healer::SelfHealer;
 use crate::model::{
-    AlertsOnlyConfig, AthenaStrategy, BandAlertConfig, FloatSwitchConfig, HardStopsConfig,
-    HardwareConfig, PeriPumpConfig, PumpRole, RoomConfig, RoomRuntimeState, SelfHealConfig,
-    StagePreset, SumpAlertConfig, TankChemistryConfig, ZoneConfig,
+    AlertsOnlyConfig, AthenaStrategy, AutonomyMode, BandAlertConfig, BrainToolCallLog,
+    FloatSwitchConfig, HardStopsConfig, HardwareConfig, PeriPumpConfig, PumpRole, RoomConfig,
+    RoomRuntimeState, StagePreset, SumpAlertConfig, TankChemistryConfig, ZoneConfig,
 };
 use crate::safety::SafetyMonitor;
 use crate::server::{AppState, ManagedRoom, build_router};
@@ -36,7 +37,7 @@ use crate::store::Store;
 #[command(
     name = "xylem",
     version,
-    about = "First-principles P1/P2/P3 crop steering controller"
+    about = "First-principles P1/P2/P3 crop steering controller with Frontier Brain"
 )]
 struct Cli {
     #[arg(long, env = "XYLEM_HOST", default_value = "0.0.0.0")]
@@ -104,10 +105,7 @@ async fn main() -> Result<()> {
     let mut loaded = store.load_rooms()?;
     if loaded.is_empty() && is_demo {
         let demo_room = seed_demo_room();
-        let mut demo_rt = RoomRuntimeState {
-            learned_ml_per_01_ph: Some(7.4),
-            ..Default::default()
-        };
+        let mut demo_rt = RoomRuntimeState::default();
         for zid in [1_u32, 2, 3] {
             demo_rt.zones.insert(
                 zid,
@@ -132,15 +130,50 @@ async fn main() -> Result<()> {
         store.save_room(&demo_room, &demo_rt)?;
         let _ = store.record_event(
             "f2",
-            "heal",
-            "PH_UP_CORRECTED",
-            "Low pH corrected into band (5.42 → 5.98) via 22.0 mL Athena Balance (pH Up) + 4m recirc mix",
+            "brain",
+            "EMPTY_BLOOM_CAUGHT",
+            "Spotted Core +0.78 EC / Bloom +0.01 EC in batch history — refused Core top-up, kept watering, alerted grower",
         );
-        let _ = store.record_event(
-            "f2",
-            "heal",
-            "PROBE_VERIFIED",
-            "Cross-checked inline pH 5.98 against Guardian backup 5.97 (245W recirc confirmed)",
+        let _ = store.record_brain_run(
+            Some("f2"),
+            "alert:FEED_EC",
+            "observe (shadow)",
+            "Low batch EC (0.96 vs 2.4–3.2 target) is caused by an **empty or air-locked Athena Bloom jug**, NOT under-dosing across the board. HA Recorder history shows Core raised EC from 0.18 → 0.96 (+0.78 mS/cm) while Bloom fired 20 min later and moved EC 0.96 → 0.97 (+0.01 mS/cm). **Do NOT dose Core** (risks Ca/N toxicity). Watering continues normally so plants never starve. Replace/prime the Bloom jug, then dose only the missing Bloom portion with recirc confirmed >= 80 W.",
+            &[
+                BrainToolCallLog {
+                    tool: "get_room_dossier".into(),
+                    input: json!({ "room_id": "f2" }),
+                    output: json!({ "ok": true, "stage": "bulk", "feed_ec": 2.8, "tank_pct": 84 }),
+                    executed: true,
+                },
+                BrainToolCallLog {
+                    tool: "get_ha_history".into(),
+                    input: json!({
+                        "entity_ids": [
+                            "sensor.f2_feed_ec",
+                            "button.f2_peri_core_start",
+                            "button.f2_peri_bloom_start"
+                        ],
+                        "hours": 6
+                    }),
+                    output: json!({
+                        "ok": true,
+                        "ec_delta_after_core": "+0.78 mS/cm",
+                        "ec_delta_after_bloom": "+0.01 mS/cm"
+                    }),
+                    executed: true,
+                },
+                BrainToolCallLog {
+                    tool: "notify_grower".into(),
+                    input: json!({
+                        "room_id": "f2",
+                        "title": "F2 Bloom jug likely empty",
+                        "message": "Core raised EC +0.78, Bloom added +0.01. Refusing Core top-up; swap/prime Bloom."
+                    }),
+                    output: json!({ "executed": false, "status": "proposed" }),
+                    executed: false,
+                },
+            ],
         );
         let now = chrono::Utc::now();
         for (i, (zid, zname, reason, v_b, v_a)) in [
@@ -179,7 +212,6 @@ async fn main() -> Result<()> {
                 last_evals: BTreeMap::new(),
                 last_hard_stop: None,
                 last_alerts: Vec::new(),
-                last_remedy: None,
             },
         );
     }
@@ -191,17 +223,16 @@ async fn main() -> Result<()> {
         ha,
         actuator: Arc::new(Actuator::new()),
         chemistry: Arc::new(ChemistryEngine::new()),
+        brain: Arc::new(BrainEngine::new()),
         safety: Mutex::new(SafetyMonitor::default()),
-        healer: Mutex::new(SelfHealer::default()),
         rooms: RwLock::new(rooms_map),
         ha_states: RwLock::new(Default::default()),
         tx,
     });
 
-    // Initial tick before serving
     app_state.tick_once(true).await;
 
-    // Background 5-second deterministic control loop
+    // Background 5-second deterministic Spinal Cord loop
     let loop_state = Arc::clone(&app_state);
     tokio::spawn(async move {
         let mut tick_count: u64 = 0;
@@ -210,7 +241,6 @@ async fn main() -> Result<()> {
         loop {
             interval.tick().await;
             tick_count += 1;
-            // Record VWC/EC history sample once per minute (every 12th 5s tick)
             let sample = tick_count.is_multiple_of(12);
             loop_state.tick_once(sample).await;
             if tick_count.is_multiple_of(720) {
@@ -260,12 +290,13 @@ async fn shutdown_signal(state: Arc<AppState>) {
     }
 }
 
-fn seed_demo_room() -> RoomConfig {
+pub fn seed_demo_room() -> RoomConfig {
     RoomConfig {
         id: "f2".into(),
         name: "Flower 2".into(),
         enabled: true,
         shadow: true,
+        autonomy: AutonomyMode::Observe,
         lights_on: "22:00".into(),
         lights_off: "10:00".into(),
         media_litres: 8.3,
@@ -275,6 +306,9 @@ fn seed_demo_room() -> RoomConfig {
             pump: "switch.f2_main_pump".into(),
             mainline: Some("switch.f2_mainline".into()),
             max_shot_sec: 900,
+            pump_power_sensor: Some("sensor.f2_pump_power".into()),
+            backup_pump: None,
+            sensor_node_restarts: vec![],
             zones: vec![
                 ZoneConfig {
                     id: 1,
@@ -316,11 +350,13 @@ fn seed_demo_room() -> RoomConfig {
                 min: 2.0,
                 max: 3.5,
             }),
+            backup_feed_ec: None,
             feed_ph: Some(BandAlertConfig {
                 entity: "sensor.f2_feed_ph".into(),
                 min: 5.6,
                 max: 6.5,
             }),
+            backup_feed_ph: Some("sensor.f2_feed_ph".into()),
             tank_level_sensor: Some("sensor.f2_tank_level".into()),
             sump_power: Some(SumpAlertConfig {
                 entity: "sensor.f2_sump_power".into(),
@@ -329,33 +365,20 @@ fn seed_demo_room() -> RoomConfig {
             }),
             notify_service: Some("script/crop_steering_push".into()),
         },
-        self_heal: SelfHealConfig {
-            enabled: true,
-            refill_action: Some("script.f2_auto_refill".into()),
-            auto_clear_zombie_holds: true,
-            zombie_hold_min: 35,
-            peer_row_vwc_inference: true,
-            pump_power_sensor: Some("sensor.f2_pump_power".into()),
-            ..Default::default()
-        },
         chemistry: TankChemistryConfig {
-            autopilot_enabled: true,
             tank_size_l: 200.0,
             mix_pump: Some("switch.f2_main_pump".into()),
             mix_valve: Some("switch.f2_recirc_valve".into()),
             mix_power_sensor: Some("sensor.f2_pump_power".into()),
             mix_min_watts: 80.0,
             mix_minutes: 4,
-            auto_ph_enabled: true,
             target_ph_min: 5.8,
             target_ph_max: 6.2,
-            ml_per_01_ph: 8.0,
             max_ph_dose_ml: 35.0,
-            max_tries_per_episode: 3,
-            auto_ec_enabled: true,
+            max_macro_dose_ml: 500.0,
             target_ec_min: 2.4,
             target_ec_max: 3.2,
-            ml_per_01_ec_total: 40.0,
+            refill_action: Some("script.f2_auto_refill".into()),
             fill_valve: Some("switch.f2_ro_fill_valve".into()),
             full_sensor: None,
             full_state: "on".into(),

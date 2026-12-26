@@ -147,6 +147,28 @@ fn default_one() -> f64 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyMode {
+    /// Brain diagnoses & proposes actions only; zero mutating tool execution.
+    #[default]
+    Observe,
+    /// Brain sends alerts and may run bounded pH trims (<= 25 mL with recirc watt check).
+    Assisted,
+    /// Brain has full bounded tool authority subject to compiled Rust physics fuses & allowlists.
+    Autopilot,
+}
+
+impl AutonomyMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Assisted => "assisted",
+            Self::Autopilot => "autopilot",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareConfig {
     pub pump: String,
@@ -154,6 +176,12 @@ pub struct HardwareConfig {
     pub mainline: Option<String>,
     #[serde(default = "default_max_shot_sec")]
     pub max_shot_sec: u32,
+    #[serde(default)]
+    pub pump_power_sensor: Option<String>,
+    #[serde(default)]
+    pub backup_pump: Option<String>,
+    #[serde(default)]
+    pub sensor_node_restarts: Vec<String>,
     pub zones: Vec<ZoneConfig>,
 }
 
@@ -214,7 +242,11 @@ pub struct AlertsOnlyConfig {
     #[serde(default)]
     pub feed_ec: Option<BandAlertConfig>,
     #[serde(default)]
+    pub backup_feed_ec: Option<String>,
+    #[serde(default)]
     pub feed_ph: Option<BandAlertConfig>,
+    #[serde(default)]
+    pub backup_feed_ph: Option<String>,
     #[serde(default)]
     pub tank_level_sensor: Option<String>,
     #[serde(default)]
@@ -224,99 +256,8 @@ pub struct AlertsOnlyConfig {
     pub notify_service: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SelfHealConfig {
-    /// Master toggle for autonomous remediation playbooks (default: true).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Script, button, or fill-valve switch triggered automatically when low-tank float trips.
-    #[serde(default)]
-    pub refill_action: Option<String>,
-    /// Optional full-tank float to close a raw fill valve early.
-    #[serde(default)]
-    pub full_float_entity: Option<String>,
-    /// Hard safety timeout (minutes) on auto-refill before closing valve & escalating.
-    #[serde(default = "default_max_fill_min")]
-    pub max_fill_min: u32,
-    /// Automatically clear a manual hold switch stuck ON past `zombie_hold_min`.
-    #[serde(default = "default_true")]
-    pub auto_clear_zombie_holds: bool,
-    #[serde(default = "default_zombie_hold_min")]
-    pub zombie_hold_min: u32,
-    /// Secondary feed EC sensor for automatic probe failover.
-    #[serde(default)]
-    pub backup_feed_ec: Option<String>,
-    /// Secondary feed pH sensor for automatic probe failover (e.g. Guardian vs inline probe).
-    #[serde(default)]
-    pub backup_feed_ph: Option<String>,
-    /// Optional HA script/switch for bounded pH Down micro-dosing (max 2 tries per tank).
-    #[serde(default)]
-    pub ph_down_action: Option<String>,
-    /// Optional HA script/switch for bounded pH Up micro-dosing (max 2 tries per tank).
-    #[serde(default)]
-    pub ph_up_action: Option<String>,
-    /// Minutes to mix tank after a chemistry correction before re-reading & firing shots.
-    #[serde(default = "default_mix_wait_min")]
-    pub mix_wait_min: u32,
-    /// Biological survival pH floor; inside [toxic_ph_min, toxic_ph_max] Xylem still waters if correction isn't available.
-    #[serde(default = "default_toxic_ph_min")]
-    pub toxic_ph_min: f64,
-    #[serde(default = "default_toxic_ph_max")]
-    pub toxic_ph_max: f64,
-    /// Steer a row whose VWC probe dropped offline from healthy sibling rows in the same room.
-    #[serde(default = "default_true")]
-    pub peer_row_vwc_inference: bool,
-    /// Optional ESPHome restart buttons/switches pulsed once (6h cooldown) when VWC probes drop out.
-    #[serde(default)]
-    pub sensor_node_restarts: Vec<String>,
-    /// Optional pump watts sensor; if < 5W while pump is ON, cycles pump & fails over to `backup_pump`.
-    #[serde(default)]
-    pub pump_power_sensor: Option<String>,
-    #[serde(default)]
-    pub backup_pump: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_max_fill_min() -> u32 {
-    20
-}
-fn default_zombie_hold_min() -> u32 {
-    35
-}
-fn default_mix_wait_min() -> u32 {
-    5
-}
-fn default_toxic_ph_min() -> f64 {
-    4.3
-}
-fn default_toxic_ph_max() -> f64 {
-    7.8
-}
-
-impl Default for SelfHealConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            refill_action: None,
-            full_float_entity: None,
-            max_fill_min: 20,
-            auto_clear_zombie_holds: true,
-            zombie_hold_min: 35,
-            backup_feed_ec: None,
-            backup_feed_ph: None,
-            ph_down_action: None,
-            ph_up_action: None,
-            mix_wait_min: 5,
-            toxic_ph_min: 4.3,
-            toxic_ph_max: 7.8,
-            peer_row_vwc_inference: true,
-            sensor_node_restarts: Vec::new(),
-            pump_power_sensor: None,
-            backup_pump: None,
-        }
-    }
+fn default_max_macro_dose_ml() -> f64 {
+    500.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,8 +316,6 @@ fn default_stock_rem() -> f64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TankChemistryConfig {
-    #[serde(default = "default_true")]
-    pub autopilot_enabled: bool,
     #[serde(default = "default_tank_size_l")]
     pub tank_size_l: f64,
     /// Recirculation pump (can be same as irrigation main pump when `mix_valve` routes back to tank!).
@@ -392,32 +331,20 @@ pub struct TankChemistryConfig {
     pub mix_min_watts: f64,
     #[serde(default = "default_chem_mix_min")]
     pub mix_minutes: u32,
-
-    /// Closed-loop pH Autopilot: raises low pH with Balance (pH Up) & lowers high pH with pH Down.
-    #[serde(default = "default_true")]
-    pub auto_ph_enabled: bool,
     #[serde(default = "default_ph_min")]
     pub target_ph_min: f64,
     #[serde(default = "default_ph_max")]
     pub target_ph_max: f64,
-    /// mL needed to shift full tank by 0.1 pH (auto-learns from real tank response!).
-    #[serde(default = "default_ml_per_01_ph")]
-    pub ml_per_01_ph: f64,
     #[serde(default = "default_max_ph_dose_ml")]
     pub max_ph_dose_ml: f64,
-    #[serde(default = "default_max_chem_tries")]
-    pub max_tries_per_episode: u32,
-
-    /// Closed-loop EC Autopilot: boosts low EC with Core+Bloom (or Grow/Fade) & dilutes high EC with RO fill valve.
-    #[serde(default = "default_true")]
-    pub auto_ec_enabled: bool,
+    #[serde(default = "default_max_macro_dose_ml")]
+    pub max_macro_dose_ml: f64,
     #[serde(default = "default_ec_min")]
     pub target_ec_min: f64,
     #[serde(default = "default_ec_max")]
     pub target_ec_max: f64,
-    #[serde(default = "default_ml_per_01_ec")]
-    pub ml_per_01_ec_total: f64,
-
+    #[serde(default)]
+    pub refill_action: Option<String>,
     #[serde(default)]
     pub fill_valve: Option<String>,
     #[serde(default)]
@@ -443,14 +370,8 @@ fn default_ph_min() -> f64 {
 fn default_ph_max() -> f64 {
     6.2
 }
-fn default_ml_per_01_ph() -> f64 {
-    8.0
-}
 fn default_max_ph_dose_ml() -> f64 {
     35.0
-}
-fn default_max_chem_tries() -> u32 {
-    3
 }
 fn default_ec_min() -> f64 {
     2.4
@@ -458,30 +379,23 @@ fn default_ec_min() -> f64 {
 fn default_ec_max() -> f64 {
     3.2
 }
-fn default_ml_per_01_ec() -> f64 {
-    40.0
-}
 
 impl Default for TankChemistryConfig {
     fn default() -> Self {
         Self {
-            autopilot_enabled: true,
             tank_size_l: 200.0,
             mix_pump: None,
             mix_valve: None,
             mix_power_sensor: None,
             mix_min_watts: 80.0,
             mix_minutes: 4,
-            auto_ph_enabled: true,
             target_ph_min: 5.8,
             target_ph_max: 6.2,
-            ml_per_01_ph: 8.0,
             max_ph_dose_ml: 35.0,
-            max_tries_per_episode: 3,
-            auto_ec_enabled: true,
+            max_macro_dose_ml: 500.0,
             target_ec_min: 2.4,
             target_ec_max: 3.2,
-            ml_per_01_ec_total: 40.0,
+            refill_action: None,
             fill_valve: None,
             full_sensor: None,
             full_state: "on".into(),
@@ -498,6 +412,9 @@ pub struct RoomConfig {
     /// Per-room dry-run mode (logs & charts shots without switching HA hardware).
     #[serde(default)]
     pub shadow: bool,
+    /// Autonomy level for the Frontier Brain on this room (Observe / Assisted / Autopilot).
+    #[serde(default)]
+    pub autonomy: AutonomyMode,
     /// Lights-on clock time `"HH:MM"` (24h).
     pub lights_on: String,
     /// Lights-off clock time `"HH:MM"` (24h). Supports overnight schedules like `"22:00"` -> `"10:00"`.
@@ -512,8 +429,6 @@ pub struct RoomConfig {
     pub hard_stops: HardStopsConfig,
     #[serde(default)]
     pub alerts: AlertsOnlyConfig,
-    #[serde(default)]
-    pub self_heal: SelfHealConfig,
     #[serde(default)]
     pub chemistry: TankChemistryConfig,
 }
@@ -641,17 +556,128 @@ pub struct RoomRuntimeState {
     /// Per-zone isolated faults (e.g. one row's valve failed to open) so healthy rows keep watering!
     #[serde(default)]
     pub isolated_zones: std::collections::BTreeMap<u32, String>,
-    /// Learned tank sensitivity (mL per 0.1 pH) adapted from actual closed-loop pH trims.
+    /// Persisted grow-day key for daily dose budget accounting.
     #[serde(default)]
-    pub learned_ml_per_01_ph: Option<f64>,
-    /// Locked if a pH dose produced < 0.04 pH movement or overshot (prevents dumping bottle on dead probe/empty jug).
+    pub daily_dose_day_key: i64,
+    /// Total mL dosed per peristaltic pump during `daily_dose_day_key`.
     #[serde(default)]
-    pub ph_doser_locked: Option<String>,
-    #[serde(default)]
-    pub ph_tries_this_episode: u32,
-    #[serde(default)]
-    pub ec_tries_this_episode: u32,
+    pub daily_dosed_ml: std::collections::BTreeMap<String, f64>,
     pub zones: std::collections::BTreeMap<u32, ZoneRuntimeState>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_brain_provider() -> String {
+    "anthropic".into()
+}
+
+fn default_brain_model() -> String {
+    "claude-sonnet-4-5".into()
+}
+
+fn default_wake_debounce_min() -> u32 {
+    15
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrainConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_brain_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_brain_model")]
+    pub model: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default = "crate::brain::default_playbook_md")]
+    pub playbook_md: String,
+    #[serde(default = "default_true")]
+    pub wake_on_alerts: bool,
+    #[serde(default = "default_wake_debounce_min")]
+    pub wake_debounce_min: u32,
+}
+
+impl Default for BrainConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: default_brain_provider(),
+            api_key: String::new(),
+            model: default_brain_model(),
+            base_url: String::new(),
+            playbook_md: crate::brain::default_playbook_md(),
+            wake_on_alerts: true,
+            wake_debounce_min: default_wake_debounce_min(),
+        }
+    }
+}
+
+impl BrainConfig {
+    pub fn to_view(&self) -> BrainConfigView {
+        let trimmed = self.api_key.trim();
+        let configured = !trimmed.is_empty();
+        let hint = if configured {
+            let tail: String = trimmed
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            Some(format!("...{tail}"))
+        } else {
+            None
+        };
+        BrainConfigView {
+            enabled: self.enabled,
+            provider: self.provider.clone(),
+            api_key_configured: configured,
+            api_key_hint: hint,
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            playbook_md: self.playbook_md.clone(),
+            wake_on_alerts: self.wake_on_alerts,
+            wake_debounce_min: self.wake_debounce_min,
+        }
+    }
+}
+
+/// Safe outbound view of `BrainConfig` — NEVER serializes the raw API key.
+#[derive(Debug, Clone, Serialize)]
+pub struct BrainConfigView {
+    pub enabled: bool,
+    pub provider: String,
+    pub api_key_configured: bool,
+    pub api_key_hint: Option<String>,
+    pub model: String,
+    pub base_url: String,
+    pub playbook_md: String,
+    pub wake_on_alerts: bool,
+    pub wake_debounce_min: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrainToolCallLog {
+    pub tool: String,
+    pub input: serde_json::Value,
+    pub output: serde_json::Value,
+    pub executed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrainRunRecord {
+    pub id: i64,
+    pub room_id: Option<String>,
+    pub trigger: String,
+    pub autonomy: String,
+    pub diagnosis: String,
+    pub tools: Vec<BrainToolCallLog>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

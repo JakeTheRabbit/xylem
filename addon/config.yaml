@@ -1,7 +1,7 @@
 name: Xylem
-version: "0.1.0"
+version: "0.2.0"
 slug: xylem
-description: First-principles P1/P2/P3 precision irrigation controller. Zero Home Assistant helper entities, 3 hard stops, non-blocking alerts, and 90-second setup. Starts in shadow mode by default.
+description: First-principles P1/P2/P3 irrigation controller with a deterministic Rust spinal cord and Frontier AI Brain. Zero Home Assistant helper entities, 3 hard stops, editable Grower Playbook. Starts in shadow + observe mode by default.
 url: https://github.com/JakeTheRabbit/xylem
 arch:
   - amd64
@@ -19,6 +19,14 @@ timeout: 60
 options:
   shadow: true
   log_level: info
+  ai_provider: anthropic
+  ai_model: claude-sonnet-4-5
+  ai_base_url: ""
+  ai_api_key: ""
 schema:
   shadow: bool
   log_level: list(error|warn|info|debug)
+  ai_provider: list(anthropic|openai_compatible)
+  ai_model: str?
+  ai_base_url: str?
+  ai_api_key: password?

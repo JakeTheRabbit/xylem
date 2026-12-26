@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -9,15 +10,18 @@ use tracing::{info, warn};
 use crate::actuator::Actuator;
 use crate::ha::{HaBackend, HaEntityState};
 use crate::model::{
-    AlertsOnlyConfig, AthenaStrategy, BandAlertConfig, FloatSwitchConfig, HardStopsConfig,
-    HardwareConfig, PeriPumpConfig, PumpRole, RoomConfig, RoomRuntimeState, SelfHealConfig,
-    StagePreset, SumpAlertConfig, TankChemistryConfig, ZoneConfig,
+    AlertsOnlyConfig, AthenaStrategy, AutonomyMode, BandAlertConfig, FloatSwitchConfig,
+    HardStopsConfig, HardwareConfig, PeriPumpConfig, PumpRole, RoomConfig, StagePreset,
+    SumpAlertConfig, TankChemistryConfig, ZoneConfig,
 };
+
+pub const MAX_DAILY_PH_DOSE_ML: f64 = 150.0;
+pub const MAX_DAILY_MACRO_DOSE_ML: f64 = 2500.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveChemistryJob {
     pub room_id: String,
-    pub kind: String, // "ph_up" | "ph_down" | "ec_boost" | "ec_dilute" | "full_batch" | "manual_dose"
+    pub kind: String,
     pub summary: String,
     pub step: String,
     pub started_at: DateTime<Utc>,
@@ -25,57 +29,22 @@ pub struct ActiveChemistryJob {
     pub total_est_s: f64,
 }
 
-#[derive(Debug, Clone)]
-pub enum ChemistryDecision {
-    /// Correct low pH by dosing Athena Balance (pH Up) + recirculation mix.
-    DosePhUp {
-        pump: PeriPumpConfig,
-        dose_ml: f64,
-        current_ph: f64,
-        goal_ph: f64,
-    },
-    /// Correct high pH by dosing pH Down + recirculation mix.
-    DosePhDown {
-        pump: PeriPumpConfig,
-        dose_ml: f64,
-        current_ph: f64,
-        goal_ph: f64,
-    },
-    /// Boost low feed EC by dosing Core (or Fade) + Bloom (or Grow) sequentially with recirculation mix.
-    BoostEc {
-        part_a: Option<(PeriPumpConfig, f64)>,
-        part_b: (PeriPumpConfig, f64),
-        current_ec: f64,
-        goal_ec: f64,
-    },
-    /// Dilute high feed EC with a bounded pulse of fresh RO water + recirculation mix.
-    DiluteEc {
-        fill_valve: String,
-        open_sec: f64,
-        current_ec: f64,
-        goal_ec: f64,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct ChemistryOutcome {
-    pub success: bool,
-    pub code: &'static str,
+#[derive(Debug, Clone, Serialize)]
+pub struct DoseExecutionReport {
+    pub pump_id: String,
+    pub pump_name: String,
+    pub ml_dosed: f64,
+    pub ph_before: Option<f64>,
+    pub ph_after: Option<f64>,
+    pub ec_before: Option<f64>,
+    pub ec_after: Option<f64>,
+    pub watts_confirmed: Option<f64>,
+    pub shadow: bool,
     pub summary: String,
-    pub lock_ph_doser: Option<String>,
-    pub updated_ml_per_01_ph: Option<f64>,
-    pub dosed_pumps: Vec<(String, f64)>, // (pump_id, ml_used)
-    pub reset_ph_episode: bool,
-    pub reset_ec_episode: bool,
 }
-
-type SteadyEntry = (&'static str, DateTime<Utc>, f64);
 
 pub struct ChemistryEngine {
     active_jobs: RwLock<HashMap<String, ActiveChemistryJob>>,
-    /// Tracks steady off-band start timestamps per room (`room_id -> (kind, since, last_val)`)
-    steady_watch: RwLock<HashMap<String, SteadyEntry>>,
-    last_trim_finished: RwLock<HashMap<String, DateTime<Utc>>>,
     pub settle_delay: Duration,
 }
 
@@ -83,8 +52,6 @@ impl ChemistryEngine {
     pub fn new() -> Self {
         Self {
             active_jobs: RwLock::new(HashMap::new()),
-            steady_watch: RwLock::new(HashMap::new()),
-            last_trim_finished: RwLock::new(HashMap::new()),
             settle_delay: Duration::from_millis(500),
         }
     }
@@ -97,690 +64,264 @@ impl ChemistryEngine {
         self.active_jobs.read().await.contains_key(room_id)
     }
 
-    /// Evaluates whether the batch tank needs autonomous closed-loop pH or EC correction right now.
-    /// Requires a steady reading for `steady_sec` (default 120s) with no >0.8 pH glitch jump so noisy probes never misfire.
+    /// Compiled physics-guarded peristaltic dose primitive shared by the Frontier Brain and manual rack controls.
+    /// Enforces single-dose caps, daily budget caps, low-float protection, closed irrigation valves,
+    /// recirculation pump watt verification, and restores the previous ESPHome batch dose number.
     #[allow(clippy::too_many_arguments)]
-    pub async fn evaluate_tank_need(
-        &self,
-        room: &RoomConfig,
-        runtime: &RoomRuntimeState,
-        live_ph: Option<f64>,
-        live_ec: Option<f64>,
-        tank_pct: Option<f64>,
-        now: DateTime<Utc>,
-        steady_sec: i64,
-    ) -> Option<ChemistryDecision> {
-        let chem = &room.chemistry;
-        if !chem.autopilot_enabled || !room.enabled {
-            return None;
-        }
-        if self.is_busy(&room.id).await {
-            return None;
-        }
-        // Cooldown of 2 minutes after any trim finishes before starting another evaluation
-        if let Some(&last_done) = self.last_trim_finished.read().await.get(&room.id)
-            && (now - last_done).num_seconds() < 120
-        {
-            return None;
-        }
-
-        let fill_fraction = (tank_pct.unwrap_or(75.0) / 100.0).clamp(0.20, 1.0);
-
-        // Don't dose concentrates into an almost-empty tank (< 12%)
-        if tank_pct.map(|p| p < 12.0).unwrap_or(false) {
-            return None;
-        }
-
-        // 1. Check Closed-Loop pH Autopilot (Low pH -> Balance/pH Up; High pH -> pH Down)
-        if chem.auto_ph_enabled
-            && runtime.ph_doser_locked.is_none()
-            && runtime.ph_tries_this_episode < chem.max_tries_per_episode
-            && let Some(ph) = live_ph
-            && (3.2..=9.8).contains(&ph)
-        {
-            let mid = (chem.target_ph_min + chem.target_ph_max) / 2.0;
-            let sensitivity = runtime
-                .learned_ml_per_01_ph
-                .unwrap_or(chem.ml_per_01_ph)
-                .max(1.0);
-
-            if ph < chem.target_ph_min {
-                if let Some(pump) = chem
-                    .pumps
-                    .iter()
-                    .find(|p| p.role == PumpRole::BalancePhUp)
-                    .cloned()
-                {
-                    if self
-                        .confirm_steady(&room.id, "ph_up", ph, 0.8, now, steady_sec)
-                        .await
-                    {
-                        let goal = (chem.target_ph_min + 0.15).min(mid);
-                        let delta_01 = ((goal - ph) * 10.0).max(1.0);
-                        let raw_ml = delta_01 * sensitivity * fill_fraction;
-                        let dose_ml =
-                            (raw_ml.clamp(2.0, chem.max_ph_dose_ml) * 10.0).round() / 10.0;
-                        return Some(ChemistryDecision::DosePhUp {
-                            pump,
-                            dose_ml,
-                            current_ph: ph,
-                            goal_ph: goal,
-                        });
-                    }
-                    return None;
-                }
-            } else if ph > chem.target_ph_max
-                && let Some(pump) = chem
-                    .pumps
-                    .iter()
-                    .find(|p| p.role == PumpRole::PhDown)
-                    .cloned()
-            {
-                if self
-                    .confirm_steady(&room.id, "ph_down", ph, 0.8, now, steady_sec)
-                    .await
-                {
-                    let goal = (chem.target_ph_max - 0.15).max(mid);
-                    let delta_01 = ((ph - goal) * 10.0).max(1.0);
-                    let raw_ml = delta_01 * sensitivity * fill_fraction;
-                    let dose_ml = (raw_ml.clamp(2.0, chem.max_ph_dose_ml) * 10.0).round() / 10.0;
-                    return Some(ChemistryDecision::DosePhDown {
-                        pump,
-                        dose_ml,
-                        current_ph: ph,
-                        goal_ph: goal,
-                    });
-                }
-                return None;
-            }
-        }
-
-        // 2. Check Closed-Loop EC Autopilot (Low EC -> Core+Bloom boost; High EC -> RO dilution)
-        if chem.auto_ec_enabled
-            && runtime.ec_tries_this_episode < chem.max_tries_per_episode
-            && let Some(ec) = live_ec
-            && (0.1..=12.0).contains(&ec)
-        {
-            let mid_ec = (chem.target_ec_min + chem.target_ec_max) / 2.0;
-
-            if ec < chem.target_ec_min {
-                // Pick stage-appropriate Athena macro pumps (Veg -> Core+Grow, Finish -> Fade+Bloom, else Core+Bloom)
-                let part_a_role = if room.strategy.stage == StagePreset::Finish {
-                    PumpRole::Fade
-                } else {
-                    PumpRole::Core
-                };
-                let part_b_role = if room.strategy.stage == StagePreset::Veg {
-                    PumpRole::Grow
-                } else {
-                    PumpRole::Bloom
-                };
-                let pump_a = chem
-                    .pumps
-                    .iter()
-                    .find(|p| p.role == part_a_role)
-                    .or_else(|| chem.pumps.iter().find(|p| p.role == PumpRole::Core))
-                    .cloned();
-                let pump_b = chem
-                    .pumps
-                    .iter()
-                    .find(|p| p.role == part_b_role)
-                    .or_else(|| chem.pumps.iter().find(|p| p.role == PumpRole::Bloom))
-                    .cloned();
-
-                if let Some(pb) = pump_b {
-                    if self
-                        .confirm_steady(&room.id, "ec_low", ec, 1.2, now, steady_sec)
-                        .await
-                    {
-                        let goal = (chem.target_ec_min + 0.15).min(mid_ec);
-                        let delta_01 = ((goal - ec) * 10.0).max(1.0);
-                        let total_ml =
-                            (delta_01 * chem.ml_per_01_ec_total * fill_fraction).clamp(10.0, 400.0);
-                        // Athena Pro Line Core:Bloom ratio = 3 : 5 (37.5% Core, 62.5% Bloom)
-                        let (pa_pair, pb_ml) = if let Some(pa) = pump_a {
-                            (
-                                Some((pa, (total_ml * 0.375).round())),
-                                (total_ml * 0.625).round(),
-                            )
-                        } else {
-                            (None, total_ml.round())
-                        };
-                        return Some(ChemistryDecision::BoostEc {
-                            part_a: pa_pair,
-                            part_b: (pb, pb_ml),
-                            current_ec: ec,
-                            goal_ec: goal,
-                        });
-                    }
-                    return None;
-                }
-            } else if ec > chem.target_ec_max
-                && tank_pct.map(|p| p < 88.0).unwrap_or(false)
-                && let Some(fv) = chem
-                    .fill_valve
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                if self
-                    .confirm_steady(&room.id, "ec_high", ec, 1.2, now, steady_sec)
-                    .await
-                {
-                    let goal = (chem.target_ec_max - 0.1).max(mid_ec);
-                    let ratio_needed = ((ec - goal) / ec).clamp(0.03, 0.20);
-                    // Approximate RO valve open seconds (~15 L/min typical RO/fill line -> 0.25 L/s)
-                    let litres_add = chem.tank_size_l * fill_fraction * ratio_needed;
-                    let open_sec = (litres_add / 0.25).clamp(10.0, 90.0).round();
-                    return Some(ChemistryDecision::DiluteEc {
-                        fill_valve: fv.to_string(),
-                        open_sec,
-                        current_ec: ec,
-                        goal_ec: goal,
-                    });
-                }
-                return None;
-            }
-        }
-
-        // Everything inside target bands -> clear steady tracker
-        self.steady_watch.write().await.remove(&room.id);
-        None
-    }
-
-    async fn confirm_steady(
-        &self,
-        room_id: &str,
-        kind: &'static str,
-        val: f64,
-        max_jump: f64,
-        now: DateTime<Utc>,
-        steady_sec: i64,
-    ) -> bool {
-        let mut map = self.steady_watch.write().await;
-        if let Some((prev_kind, since, last_val)) = map.get_mut(room_id)
-            && *prev_kind == kind
-            && (val - *last_val).abs() <= max_jump
-        {
-            *last_val = val;
-            return (now - *since).num_seconds() >= steady_sec;
-        }
-        map.insert(room_id.to_string(), (kind, now, val));
-        steady_sec <= 0
-    }
-
-    /// Executes a closed-loop pH or EC correction safely:
-    /// 1. Acquires shared pump lock via `Actuator` (never overlaps with irrigation shots!).
-    /// 2. Ensures all zone valves & mainline are closed.
-    /// 3. Starts recirculation (`mix_valve` + `mix_pump`) & verifies pump wattage interlock!
-    /// 4. Injects exact mL on ESPHome peristaltic pump (restoring batch `number.*` value afterwards).
-    /// 5. Mixes for `mix_minutes`, stops recirc, reads post-mix probe, and computes closed-loop verdict!
-    #[allow(clippy::too_many_arguments)]
-    pub async fn execute_decision(
+    pub async fn dose_pump_with_recirc(
         &self,
         ha: &dyn HaBackend,
         actuator: &Actuator,
         room: &RoomConfig,
-        decision: ChemistryDecision,
-        ph_probe_entity: Option<&str>,
-        ec_probe_entity: Option<&str>,
+        pump_id: &str,
+        ml: f64,
+        already_dosed_today_ml: f64,
+        use_recirc: bool,
         shadow: bool,
-        mix_override_sec: Option<f64>,
-    ) -> ChemistryOutcome {
+        mix_sec_override: Option<f64>,
+    ) -> Result<DoseExecutionReport> {
+        let Some(pump) = room
+            .chemistry
+            .pumps
+            .iter()
+            .find(|p| p.id == pump_id)
+            .cloned()
+        else {
+            bail!(
+                "Peristaltic pump '{pump_id}' not found in room '{}'",
+                room.id
+            );
+        };
+
+        let is_ph = matches!(pump.role, PumpRole::BalancePhUp | PumpRole::PhDown);
+        let single_cap = if is_ph {
+            room.chemistry.max_ph_dose_ml.clamp(5.0, 60.0)
+        } else {
+            room.chemistry.max_macro_dose_ml.clamp(25.0, 1500.0)
+        };
+        let daily_cap = if is_ph {
+            MAX_DAILY_PH_DOSE_ML
+        } else {
+            MAX_DAILY_MACRO_DOSE_ML
+        };
+
+        if !ml.is_finite() || ml < 0.5 {
+            bail!("Dose volume must be at least 0.5 mL (requested {ml})");
+        }
+        if ml > single_cap {
+            bail!(
+                "Single-dose fuse rejected {ml:.1} mL for {} (cap: {single_cap:.1} mL)",
+                pump.name
+            );
+        }
+        if already_dosed_today_ml + ml > daily_cap {
+            bail!(
+                "Daily budget fuse rejected {ml:.1} mL for {} (already dosed {already_dosed_today_ml:.1} / {daily_cap:.1} mL today)",
+                pump.name
+            );
+        }
+
+        if shadow {
+            let summary = format!(
+                "[Shadow] Would dose {ml:.1} mL of {} in {}{}",
+                pump.name,
+                room.name,
+                if use_recirc {
+                    format!(" with {}m recirc mix", room.chemistry.mix_minutes)
+                } else {
+                    String::new()
+                }
+            );
+            info!(room = %room.id, pump = %pump.id, ml, "{summary}");
+            return Ok(DoseExecutionReport {
+                pump_id: pump.id,
+                pump_name: pump.name,
+                ml_dosed: ml,
+                ph_before: None,
+                ph_after: None,
+                ec_before: None,
+                ec_after: None,
+                watts_confirmed: None,
+                shadow: true,
+                summary,
+            });
+        }
+
+        // Never dose concentrates when a physical low-tank float is tripped
+        if let Some(fl) = &room.hard_stops.low_float
+            && !fl.entity.trim().is_empty()
+            && let Some(st) = ha.read_entity(&fl.entity).await.ok().flatten()
+            && st.is_available()
+            && st.state.eq_ignore_ascii_case(&fl.trip_state)
+        {
+            bail!(
+                "Low tank float ({}) reads '{}' — refusing to dose concentrates into empty tank",
+                fl.entity,
+                st.state
+            );
+        }
+
         let chem = &room.chemistry;
+        let ph_ent = room.alerts.feed_ph.as_ref().map(|b| b.entity.as_str());
+        let ec_ent = room.alerts.feed_ec.as_ref().map(|b| b.entity.as_str());
         let mix_pump = chem
             .mix_pump
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&room.hardware.pump);
-        let mix_sec = mix_override_sec.unwrap_or((chem.mix_minutes.max(1) as f64) * 60.0);
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let (kind_str, summary) = match &decision {
-            ChemistryDecision::DosePhUp {
-                pump,
-                dose_ml,
-                current_ph,
-                goal_ph,
-            } => (
-                "ph_up",
-                format!(
-                    "Low pH {current_ph:.2} → dosing {dose_ml:.1} mL {} to reach {goal_ph:.2}",
-                    pump.name
+        if !use_recirc || mix_pump.is_none() {
+            let ph_before = Self::read_probe(ha, ph_ent).await;
+            let ec_before = Self::read_probe(ha, ec_ent).await;
+            Self::dose_peri_pump(ha, &pump, ml, self.settle_delay).await?;
+            let ph_after = Self::read_probe(ha, ph_ent).await;
+            let ec_after = Self::read_probe(ha, ec_ent).await;
+            return Ok(DoseExecutionReport {
+                pump_id: pump.id,
+                pump_name: pump.name.clone(),
+                ml_dosed: ml,
+                ph_before,
+                ph_after,
+                ec_before,
+                ec_after,
+                watts_confirmed: None,
+                shadow: false,
+                summary: format!(
+                    "Dosed {ml:.1} mL of {} in {} (no recirc)",
+                    pump.name, room.name
                 ),
-            ),
-            ChemistryDecision::DosePhDown {
-                pump,
-                dose_ml,
-                current_ph,
-                goal_ph,
-            } => (
-                "ph_down",
-                format!(
-                    "High pH {current_ph:.2} → dosing {dose_ml:.1} mL {} to reach {goal_ph:.2}",
-                    pump.name
-                ),
-            ),
-            ChemistryDecision::BoostEc {
-                part_a,
-                part_b,
-                current_ec,
-                goal_ec,
-            } => {
-                let desc = if let Some((pa, a_ml)) = part_a {
-                    format!(
-                        "{a_ml:.0} mL {} + {:.0} mL {}",
-                        pa.name, part_b.1, part_b.0.name
-                    )
-                } else {
-                    format!("{:.0} mL {}", part_b.1, part_b.0.name)
-                };
-                (
-                    "ec_boost",
-                    format!("Low EC {current_ec:.2} → dosing {desc} to reach {goal_ec:.2} mS/cm"),
-                )
-            }
-            ChemistryDecision::DiluteEc {
-                open_sec,
-                current_ec,
-                goal_ec,
-                ..
-            } => (
-                "ec_dilute",
-                format!(
-                    "High EC {current_ec:.2} → adding {open_sec:.0}s fresh RO water to reach {goal_ec:.2} mS/cm"
-                ),
-            ),
-        };
-
-        // Wait if an irrigation shot is currently running on this room
-        while actuator.is_room_busy(&room.id).await {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            });
         }
+
+        let mix_pump_id = mix_pump.unwrap();
+        let _pump_guard = actuator.lock_pump(mix_pump_id).await;
+        let mix_sec = mix_sec_override
+            .unwrap_or((chem.mix_minutes.max(1) as f64) * 60.0)
+            .max(0.01);
 
         self.active_jobs.write().await.insert(
             room.id.clone(),
             ActiveChemistryJob {
                 room_id: room.id.clone(),
-                kind: kind_str.into(),
-                summary: summary.clone(),
-                step: "Starting recirculation loop".into(),
+                kind: if is_ph { "ph_dose" } else { "macro_dose" }.into(),
+                summary: format!("Dosing {ml:.1} mL {}", pump.name),
+                step: "Closing irrigation valves & starting recirculation".into(),
                 started_at: Utc::now(),
                 elapsed_s: 0.0,
-                total_est_s: mix_sec + 15.0,
+                total_est_s: mix_sec + 5.0,
             },
         );
 
-        if shadow {
-            info!(room = %room.id, "[SHADOW CHEMISTRY] {summary}");
-            self.active_jobs.write().await.remove(&room.id);
-            self.last_trim_finished
-                .write()
-                .await
-                .insert(room.id.clone(), Utc::now());
-            self.steady_watch.write().await.remove(&room.id);
-            return ChemistryOutcome {
-                success: true,
-                code: "CHEM_SHADOW_SIMULATED",
-                summary: format!("[Shadow] Would execute: {summary}"),
-                lock_ph_doser: None,
-                updated_ml_per_01_ph: None,
-                dosed_pumps: Vec::new(),
-                reset_ph_episode: false,
-                reset_ec_episode: false,
-            };
-        }
-
-        // 1. Close all irrigation valves first so chemicals never enter the root lines unmixed!
-        if let Some(ml) = room.hardware.mainline.as_deref().filter(|s| !s.is_empty()) {
-            let _ = ha.set_switch(ml, false).await;
-        }
-        for z in &room.hardware.zones {
-            let _ = ha.set_switch(&z.valve, false).await;
-        }
-
-        // 2. Open recirculation valve & start recirculation pump
-        if let Some(mv) = chem.mix_valve.as_deref().filter(|s| !s.is_empty()) {
-            let _ = ha.set_switch(mv, true).await;
-        }
-        tokio::time::sleep(self.settle_delay).await;
-        if let Err(e) = ha.set_switch(mix_pump, true).await {
-            self.stop_recirc(ha, chem, mix_pump).await;
-            self.active_jobs.write().await.remove(&room.id);
-            return ChemistryOutcome {
-                success: false,
-                code: "CHEM_RECIRC_FAIL",
-                summary: format!(
-                    "Aborted chemistry dose: failed to start mix pump {mix_pump} ({e})"
-                ),
-                lock_ph_doser: None,
-                updated_ml_per_01_ph: None,
-                dosed_pumps: Vec::new(),
-                reset_ph_episode: false,
-                reset_ec_episode: false,
-            };
-        }
-        tokio::time::sleep(self.settle_delay * 2).await;
-
-        // 3. HARD CIRCULATION INTERLOCK: Never inject acid, Balance, or nutrients into 0W stagnant water!
-        if chem.mix_min_watts > 0.0
-            && let Some(pwr_id) = chem.mix_power_sensor.as_deref().filter(|s| !s.is_empty())
-            && let Ok(Some(st)) = ha.read_entity(pwr_id).await
-            && let Some(watts) = st.as_f64()
-            && watts < chem.mix_min_watts
-        {
-            warn!(room = %room.id, watts, min = chem.mix_min_watts, "Circulation interlock tripped!");
-            self.stop_recirc(ha, chem, mix_pump).await;
-            self.active_jobs.write().await.remove(&room.id);
-            return ChemistryOutcome {
-                success: false,
-                code: "CHEM_NO_CIRCULATION",
-                summary: format!(
-                    "Aborted chemistry dose: mix pump drew {watts:.1}W (< {:.0}W interlock) — refused to dose stagnant pipe",
-                    chem.mix_min_watts
-                ),
-                lock_ph_doser: None,
-                updated_ml_per_01_ph: None,
-                dosed_pumps: Vec::new(),
-                reset_ph_episode: false,
-                reset_ec_episode: false,
-            };
-        }
-
-        // 4. Execute exact injection / dilution
-        let mut dosed_pumps = Vec::new();
-        self.update_step(&room.id, "Injecting precision dose").await;
-
-        let dose_err: Option<String> = match &decision {
-            ChemistryDecision::DosePhUp { pump, dose_ml, .. }
-            | ChemistryDecision::DosePhDown { pump, dose_ml, .. } => {
-                match Self::dose_peri_pump(ha, pump, *dose_ml, self.settle_delay).await {
-                    Ok(()) => {
-                        dosed_pumps.push((pump.id.clone(), *dose_ml));
-                        None
-                    }
-                    Err(e) => Some(e.to_string()),
-                }
+        let result = async {
+            // 1. Close mainline & all row valves so recirc never pumps concentrate onto roots
+            if let Some(ml_v) = room
+                .hardware
+                .mainline
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let _ = ha.set_switch(ml_v, false).await;
             }
-            ChemistryDecision::BoostEc { part_a, part_b, .. } => {
-                let mut err = None;
-                if let Some((pa, a_ml)) = part_a {
-                    if let Err(e) = Self::dose_peri_pump(ha, pa, *a_ml, self.settle_delay).await {
-                        err = Some(e.to_string());
-                    } else {
-                        dosed_pumps.push((pa.id.clone(), *a_ml));
-                        // Separation mix gap between Core (Ca) and Bloom (PO4/SO4) prevents salt lock!
-                        self.update_step(&room.id, "Pre-mixing Part A before Part B")
-                            .await;
-                        tokio::time::sleep((self.settle_delay * 4).min(Duration::from_secs(15)))
-                            .await;
-                    }
-                }
-                if err.is_none() {
-                    if let Err(e) =
-                        Self::dose_peri_pump(ha, &part_b.0, part_b.1, self.settle_delay).await
-                    {
-                        err = Some(e.to_string());
-                    } else {
-                        dosed_pumps.push((part_b.0.id.clone(), part_b.1));
-                    }
-                }
-                err
+            for z in &room.hardware.zones {
+                let _ = ha.set_switch(&z.valve, false).await;
             }
-            ChemistryDecision::DiluteEc {
-                fill_valve,
-                open_sec,
-                ..
-            } => {
-                if let Err(e) = ha.set_switch(fill_valve, true).await {
-                    Some(e.to_string())
-                } else {
-                    tokio::time::sleep(Duration::from_secs_f64(*open_sec)).await;
-                    let _ = ha.set_switch(fill_valve, false).await;
-                    None
-                }
+            if let Some(mv) = chem.mix_valve.as_deref().filter(|s| !s.trim().is_empty()) {
+                ha.set_switch(mv, true).await?;
+                tokio::time::sleep(self.settle_delay).await;
             }
-        };
 
-        if let Some(e) = dose_err {
-            self.stop_recirc(ha, chem, mix_pump).await;
-            self.active_jobs.write().await.remove(&room.id);
-            return ChemistryOutcome {
-                success: false,
-                code: "CHEM_PUMP_ERR",
-                summary: format!("Chemistry injection failed: {e}"),
-                lock_ph_doser: None,
-                updated_ml_per_01_ph: None,
-                dosed_pumps,
-                reset_ph_episode: false,
-                reset_ec_episode: false,
-            };
-        }
+            // 2. Start recirculation pump and enforce watt interlock
+            ha.set_switch(mix_pump_id, true).await?;
+            tokio::time::sleep(self.settle_delay).await;
 
-        // 5. Run homogenization mix timer
-        self.update_step(&room.id, "Homogenizing tank via recirculation")
+            let mut watts_confirmed = None;
+            if let Some(pwr_id) = chem
+                .mix_power_sensor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && chem.mix_min_watts > 0.0
+            {
+                let w = Self::read_probe(ha, Some(pwr_id)).await.unwrap_or(0.0);
+                if w < chem.mix_min_watts {
+                    self.stop_recirc(ha, chem, mix_pump_id).await;
+                    warn!(
+                        room = %room.id,
+                        watts = w,
+                        min_w = chem.mix_min_watts,
+                        "Circulation interlock aborted dose"
+                    );
+                    bail!(
+                        "Circulation interlock failed: pump drawing {w:.1}W < {:.1}W min — no chemicals injected",
+                        chem.mix_min_watts
+                    );
+                }
+                watts_confirmed = Some(w);
+            }
+
+            // 3. Snapshot probes before dosing
+            let ph_before = Self::read_probe(ha, ph_ent).await;
+            let ec_before = Self::read_probe(ha, ec_ent).await;
+
+            self.update_step(
+                &room.id,
+                &format!("Injecting {ml:.1} mL {}", pump.name),
+            )
             .await;
-        let t0 = tokio::time::Instant::now();
-        while t0.elapsed().as_secs_f64() < mix_sec {
-            if let Some(job) = self.active_jobs.write().await.get_mut(&room.id) {
-                job.elapsed_s = t0.elapsed().as_secs_f64();
-            }
-            let rem = (mix_sec - t0.elapsed().as_secs_f64()).max(0.01);
-            tokio::time::sleep(Duration::from_secs_f64(rem.min(0.5))).await;
-        }
 
-        // 6. Stop recirculation & let probe settle
-        self.stop_recirc(ha, chem, mix_pump).await;
-        tokio::time::sleep(self.settle_delay).await;
+            if let Err(e) = Self::dose_peri_pump(ha, &pump, ml, self.settle_delay).await {
+                self.stop_recirc(ha, chem, mix_pump_id).await;
+                return Err(e);
+            }
+
+            // 4. Mix tank before reading post-dose probes
+            let started = std::time::Instant::now();
+            self.update_step(
+                &room.id,
+                &format!("Recirculating tank ({:.0}s)", mix_sec),
+            )
+            .await;
+            while started.elapsed().as_secs_f64() < mix_sec {
+                if let Some(job) = self.active_jobs.write().await.get_mut(&room.id) {
+                    job.elapsed_s = started.elapsed().as_secs_f64();
+                }
+                let rem = (mix_sec - started.elapsed().as_secs_f64()).max(0.005);
+                tokio::time::sleep(Duration::from_secs_f64(rem.min(0.5))).await;
+            }
+
+            self.stop_recirc(ha, chem, mix_pump_id).await;
+            let ph_after = Self::read_probe(ha, ph_ent).await;
+            let ec_after = Self::read_probe(ha, ec_ent).await;
+
+            let summary = format!(
+                "Dosed {ml:.1} mL {} + {:.0}s recirc{} (pH {} → {}, EC {} → {})",
+                pump.name,
+                mix_sec,
+                watts_confirmed
+                    .map(|w| format!(" @ {w:.0}W"))
+                    .unwrap_or_default(),
+                fmt_opt(ph_before),
+                fmt_opt(ph_after),
+                fmt_opt(ec_before),
+                fmt_opt(ec_after),
+            );
+            Ok(DoseExecutionReport {
+                pump_id: pump.id,
+                pump_name: pump.name,
+                ml_dosed: ml,
+                ph_before,
+                ph_after,
+                ec_before,
+                ec_after,
+                watts_confirmed,
+                shadow: false,
+                summary,
+            })
+        }
+        .await;
+
         self.active_jobs.write().await.remove(&room.id);
-        self.last_trim_finished
-            .write()
-            .await
-            .insert(room.id.clone(), Utc::now());
-        self.steady_watch.write().await.remove(&room.id);
-
-        // 7. Closed-Loop Post-Mix Verification & Adaptive Learning!
-        match decision {
-            ChemistryDecision::DosePhUp {
-                pump,
-                dose_ml,
-                current_ph,
-                ..
-            } => {
-                let after = Self::read_probe(ha, ph_probe_entity).await;
-                let Some(after_ph) = after else {
-                    return ChemistryOutcome {
-                        success: false,
-                        code: "PH_VERIFY_UNREADABLE",
-                        summary: format!(
-                            "Dosed {dose_ml:.1} mL {} from pH {current_ph:.2}, but pH probe unreadable after mix — locking auto-pH",
-                            pump.name
-                        ),
-                        lock_ph_doser: Some("pH probe unreadable after dose".into()),
-                        updated_ml_per_01_ph: None,
-                        dosed_pumps,
-                        reset_ph_episode: false,
-                        reset_ec_episode: false,
-                    };
-                };
-                let moved = after_ph - current_ph;
-                if after_ph > chem.target_ph_max + 0.15 {
-                    return ChemistryOutcome {
-                        success: false,
-                        code: "PH_OVERSHOT",
-                        summary: format!(
-                            "pH Up ({dose_ml:.1} mL {}) overshot band ({current_ph:.2} → {after_ph:.2}) — locking auto-pH until refill",
-                            pump.name
-                        ),
-                        lock_ph_doser: Some(format!("Overshot to {after_ph:.2}")),
-                        updated_ml_per_01_ph: None,
-                        dosed_pumps,
-                        reset_ph_episode: false,
-                        reset_ec_episode: false,
-                    };
-                }
-                if moved < 0.04 {
-                    return ChemistryOutcome {
-                        success: false,
-                        code: "PH_NO_RESPONSE",
-                        summary: format!(
-                            "Dosed {dose_ml:.1} mL {} but pH barely moved ({current_ph:.2} → {after_ph:.2}) — check Balance jug / air in line! Auto-pH locked so bottle isn't dumped",
-                            pump.name
-                        ),
-                        lock_ph_doser: Some(format!(
-                            "No pH response after {dose_ml:.1} mL {} ({current_ph:.2} → {after_ph:.2})",
-                            pump.name
-                        )),
-                        updated_ml_per_01_ph: None,
-                        dosed_pumps,
-                        reset_ph_episode: false,
-                        reset_ec_episode: false,
-                    };
-                }
-                // Learn actual tank sensitivity (mL per 0.1 pH)!
-                let observed_ml_per_01 = (dose_ml / (moved * 10.0)).clamp(1.5, 40.0);
-                let blended = 0.7 * chem.ml_per_01_ph + 0.3 * observed_ml_per_01;
-                let in_band = after_ph >= chem.target_ph_min;
-                ChemistryOutcome {
-                    success: true,
-                    code: if in_band {
-                        "PH_UP_CORRECTED"
-                    } else {
-                        "PH_UP_STEPPED"
-                    },
-                    summary: format!(
-                        "Low pH {} ({current_ph:.2} → {after_ph:.2}) via {dose_ml:.1} mL {} + {}m recirc mix",
-                        if in_band {
-                            "corrected into band"
-                        } else {
-                            "stepped up"
-                        },
-                        pump.name,
-                        chem.mix_minutes
-                    ),
-                    lock_ph_doser: None,
-                    updated_ml_per_01_ph: Some((blended * 10.0).round() / 10.0),
-                    dosed_pumps,
-                    reset_ph_episode: in_band,
-                    reset_ec_episode: false,
-                }
-            }
-            ChemistryDecision::DosePhDown {
-                pump,
-                dose_ml,
-                current_ph,
-                ..
-            } => {
-                let Some(after_ph) = Self::read_probe(ha, ph_probe_entity).await else {
-                    return ChemistryOutcome {
-                        success: false,
-                        code: "PH_VERIFY_UNREADABLE",
-                        summary: "pH probe unreadable after pH Down mix — locking auto-pH".into(),
-                        lock_ph_doser: Some("pH probe unreadable after dose".into()),
-                        updated_ml_per_01_ph: None,
-                        dosed_pumps,
-                        reset_ph_episode: false,
-                        reset_ec_episode: false,
-                    };
-                };
-                let moved = current_ph - after_ph;
-                if after_ph < chem.target_ph_min - 0.15 {
-                    return ChemistryOutcome {
-                        success: false,
-                        code: "PH_OVERSHOT",
-                        summary: format!(
-                            "pH Down ({dose_ml:.1} mL) overshot band ({current_ph:.2} → {after_ph:.2}) — locking auto-pH",
-                        ),
-                        lock_ph_doser: Some(format!("Overshot down to {after_ph:.2}")),
-                        updated_ml_per_01_ph: None,
-                        dosed_pumps,
-                        reset_ph_episode: false,
-                        reset_ec_episode: false,
-                    };
-                }
-                if moved < 0.04 {
-                    return ChemistryOutcome {
-                        success: false,
-                        code: "PH_NO_RESPONSE",
-                        summary: format!(
-                            "Dosed {dose_ml:.1} mL {} but pH stayed {after_ph:.2} — locking auto-pH to prevent acid dump",
-                            pump.name
-                        ),
-                        lock_ph_doser: Some("No pH movement after pH Down dose".into()),
-                        updated_ml_per_01_ph: None,
-                        dosed_pumps,
-                        reset_ph_episode: false,
-                        reset_ec_episode: false,
-                    };
-                }
-                let observed = (dose_ml / (moved * 10.0)).clamp(1.5, 40.0);
-                let blended = 0.7 * chem.ml_per_01_ph + 0.3 * observed;
-                let in_band = after_ph <= chem.target_ph_max;
-                ChemistryOutcome {
-                    success: true,
-                    code: if in_band {
-                        "PH_DOWN_CORRECTED"
-                    } else {
-                        "PH_DOWN_STEPPED"
-                    },
-                    summary: format!(
-                        "High pH {} ({current_ph:.2} → {after_ph:.2}) via {dose_ml:.1} mL {} + {}m recirc mix",
-                        if in_band {
-                            "corrected into band"
-                        } else {
-                            "stepped down"
-                        },
-                        pump.name,
-                        chem.mix_minutes
-                    ),
-                    lock_ph_doser: None,
-                    updated_ml_per_01_ph: Some((blended * 10.0).round() / 10.0),
-                    dosed_pumps,
-                    reset_ph_episode: in_band,
-                    reset_ec_episode: false,
-                }
-            }
-            ChemistryDecision::BoostEc { current_ec, .. } => {
-                let after_ec = Self::read_probe(ha, ec_probe_entity)
-                    .await
-                    .unwrap_or(current_ec);
-                let in_band = after_ec >= chem.target_ec_min;
-                ChemistryOutcome {
-                    success: true,
-                    code: "EC_BOOSTED",
-                    summary: format!(
-                        "Low EC boosted ({current_ec:.2} → {after_ec:.2} mS/cm) + {}m recirc mix",
-                        chem.mix_minutes
-                    ),
-                    lock_ph_doser: None,
-                    updated_ml_per_01_ph: None,
-                    dosed_pumps,
-                    reset_ph_episode: false,
-                    reset_ec_episode: in_band,
-                }
-            }
-            ChemistryDecision::DiluteEc {
-                open_sec,
-                current_ec,
-                ..
-            } => {
-                let after_ec = Self::read_probe(ha, ec_probe_entity)
-                    .await
-                    .unwrap_or(current_ec);
-                let in_band = after_ec <= chem.target_ec_max;
-                ChemistryOutcome {
-                    success: true,
-                    code: "EC_DILUTED",
-                    summary: format!(
-                        "High EC diluted ({current_ec:.2} → {after_ec:.2} mS/cm) via {open_sec:.0}s fresh RO water",
-                    ),
-                    lock_ph_doser: None,
-                    updated_ml_per_01_ph: None,
-                    dosed_pumps,
-                    reset_ph_episode: false,
-                    reset_ec_episode: in_band,
-                }
-            }
-        }
+        result
     }
 
     /// Doses a single peristaltic pump by exact `ml`:
@@ -792,7 +333,7 @@ impl ChemistryEngine {
         pump: &PeriPumpConfig,
         ml: f64,
         settle: Duration,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         if let Some(pwr) = pump.power_entity.as_deref().filter(|s| !s.is_empty()) {
             ha.set_switch(pwr, true).await?;
         }
@@ -826,7 +367,7 @@ impl ChemistryEngine {
     async fn stop_recirc(&self, ha: &dyn HaBackend, chem: &TankChemistryConfig, mix_pump: &str) {
         let _ = ha.set_switch(mix_pump, false).await;
         tokio::time::sleep(self.settle_delay / 2).await;
-        if let Some(mv) = chem.mix_valve.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(mv) = chem.mix_valve.as_deref().filter(|s| !s.trim().is_empty()) {
             let _ = ha.set_switch(mv, false).await;
         }
     }
@@ -846,19 +387,22 @@ impl ChemistryEngine {
     }
 }
 
-/// 1-Click Auto-Discovery: inspects live Home Assistant `/states` and builds complete, ready-to-run
-/// RoomConfigs (valves, VWC/EC probes, Athena Balance pH Up, Core/Bloom/Cleanse/Fade pumps, recirc loop,
-/// watt interlocks, and push alerts) for F2 and F1!
+fn fmt_opt(v: Option<f64>) -> String {
+    v.map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into())
+}
+
+/// 1-Click Auto-Discovery: inspects live Home Assistant `/states` and builds complete RoomConfigs
+/// for F2 and F1 defaulting safely to `shadow: true` and `autonomy: AutonomyMode::Observe`.
 pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> Vec<RoomConfig> {
     let mut out = Vec::new();
 
-    // Detect real F2 hardware on Ben's HA box
     if states.contains_key("switch.f2_row1") || states.contains_key("switch.veg_main_pump") {
         out.push(RoomConfig {
             id: "f2".into(),
             name: "Flower 2".into(),
             enabled: true,
             shadow: true,
+            autonomy: AutonomyMode::Observe,
             lights_on: "22:00".into(),
             lights_off: "10:00".into(),
             media_litres: 8.3,
@@ -868,6 +412,9 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
                 pump: "switch.veg_main_pump".into(),
                 mainline: Some("switch.espoe_irrigation_relay_2_3".into()),
                 max_shot_sec: 900,
+                pump_power_sensor: Some("sensor.f1_veg_main_pump_power".into()),
+                backup_pump: None,
+                sensor_node_restarts: vec![],
                 zones: vec![
                     ZoneConfig {
                         id: 1,
@@ -909,11 +456,13 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
                     min: 1.8,
                     max: 3.4,
                 }),
+                backup_feed_ec: None,
                 feed_ph: Some(BandAlertConfig {
                     entity: "sensor.f2_feed_ph".into(),
                     min: 5.8,
                     max: 6.2,
                 }),
+                backup_feed_ph: Some("sensor.bluelab_guardian_f2_ph".into()),
                 tank_level_sensor: Some("sensor.f2_tank_level".into()),
                 sump_power: Some(SumpAlertConfig {
                     entity: "sensor.f2_sump_pump_power".into(),
@@ -922,43 +471,20 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
                 }),
                 notify_service: Some("script/crop_steering_push".into()),
             },
-            self_heal: SelfHealConfig {
-                enabled: true,
-                refill_action: Some("script/veg_batch_tank_dose_v2_resilient".into()),
-                full_float_entity: Some("binary_sensor.veg_tank_full_float_tank_level_full".into()),
-                max_fill_min: 20,
-                auto_clear_zombie_holds: true,
-                zombie_hold_min: 35,
-                backup_feed_ec: None,
-                backup_feed_ph: Some("sensor.bluelab_guardian_f2_ph".into()),
-                ph_down_action: None,
-                ph_up_action: None,
-                mix_wait_min: 4,
-                toxic_ph_min: 4.3,
-                toxic_ph_max: 7.8,
-                peer_row_vwc_inference: true,
-                sensor_node_restarts: vec![],
-                pump_power_sensor: Some("sensor.f1_veg_main_pump_power".into()),
-                backup_pump: None,
-            },
             chemistry: TankChemistryConfig {
-                autopilot_enabled: true,
                 tank_size_l: 200.0,
                 mix_pump: Some("switch.veg_main_pump".into()),
                 mix_valve: Some("switch.espoe_irrigation_relay_2_1".into()),
                 mix_power_sensor: Some("sensor.veg_main_pump_power".into()),
                 mix_min_watts: 150.0,
                 mix_minutes: 4,
-                auto_ph_enabled: true,
                 target_ph_min: 5.8,
                 target_ph_max: 6.2,
-                ml_per_01_ph: 8.0,
                 max_ph_dose_ml: 35.0,
-                max_tries_per_episode: 3,
-                auto_ec_enabled: true,
+                max_macro_dose_ml: 500.0,
                 target_ec_min: 1.8,
                 target_ec_max: 3.3,
-                ml_per_01_ec_total: 40.0,
+                refill_action: Some("script/veg_batch_tank_dose_v2_resilient".into()),
                 fill_valve: Some("switch.espoe_irrigation_relay_2_2".into()),
                 full_sensor: Some("binary_sensor.veg_tank_full_float_tank_level_full".into()),
                 full_state: "on".into(),
@@ -1030,13 +556,13 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
         });
     }
 
-    // Detect real F1 hardware on Ben's HA box (or Demo simulator!)
     if states.contains_key("switch.f1_irrigation_pump_master_switch") {
         out.push(RoomConfig {
             id: "f1".into(),
             name: "Flower 1".into(),
             enabled: true,
             shadow: true,
+            autonomy: AutonomyMode::Observe,
             lights_on: "19:30".into(),
             lights_off: "07:30".into(),
             media_litres: 8.3,
@@ -1046,6 +572,9 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
                 pump: "switch.f1_irrigation_pump_master_switch".into(),
                 mainline: Some("switch.espoe_irrigation_relay_1_2".into()),
                 max_shot_sec: 900,
+                pump_power_sensor: Some("sensor.pump_power_switch_power".into()),
+                backup_pump: None,
+                sensor_node_restarts: vec![],
                 zones: vec![
                     ZoneConfig {
                         id: 1,
@@ -1086,11 +615,13 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
                     min: 2.2,
                     max: 3.4,
                 }),
+                backup_feed_ec: Some("sensor.f1_guardian_ec".into()),
                 feed_ph: Some(BandAlertConfig {
                     entity: "sensor.f1_guardian_feed_ph".into(),
                     min: 5.8,
                     max: 6.2,
                 }),
+                backup_feed_ph: Some("sensor.f1_guardian_ph".into()),
                 tank_level_sensor: Some("sensor.f1_tank_level".into()),
                 sump_power: Some(SumpAlertConfig {
                     entity: "sensor.f1_sump_pump_power".into(),
@@ -1099,43 +630,20 @@ pub fn auto_discover_rooms_from_ha(states: &HashMap<String, HaEntityState>) -> V
                 }),
                 notify_service: Some("script/crop_steering_push".into()),
             },
-            self_heal: SelfHealConfig {
-                enabled: true,
-                refill_action: Some("switch.espoe_irrigation_relay_1_4".into()),
-                full_float_entity: None,
-                max_fill_min: 20,
-                auto_clear_zombie_holds: true,
-                zombie_hold_min: 35,
-                backup_feed_ec: Some("sensor.f1_guardian_ec".into()),
-                backup_feed_ph: Some("sensor.f1_guardian_ph".into()),
-                ph_down_action: None,
-                ph_up_action: None,
-                mix_wait_min: 4,
-                toxic_ph_min: 4.3,
-                toxic_ph_max: 7.8,
-                peer_row_vwc_inference: true,
-                sensor_node_restarts: vec![],
-                pump_power_sensor: Some("sensor.pump_power_switch_power".into()),
-                backup_pump: None,
-            },
             chemistry: TankChemistryConfig {
-                autopilot_enabled: true,
                 tank_size_l: 200.0,
                 mix_pump: Some("switch.f1_irrigation_pump_master_switch".into()),
                 mix_valve: Some("switch.espoe_irrigation_relay_2_4".into()),
                 mix_power_sensor: Some("sensor.pump_power_switch_power".into()),
                 mix_min_watts: 100.0,
                 mix_minutes: 3,
-                auto_ph_enabled: true,
                 target_ph_min: 5.8,
                 target_ph_max: 6.2,
-                ml_per_01_ph: 8.0,
                 max_ph_dose_ml: 35.0,
-                max_tries_per_episode: 3,
-                auto_ec_enabled: true,
+                max_macro_dose_ml: 500.0,
                 target_ec_min: 2.4,
                 target_ec_max: 3.2,
-                ml_per_01_ec_total: 40.0,
+                refill_action: Some("switch.espoe_irrigation_relay_1_4".into()),
                 fill_valve: Some("switch.espoe_irrigation_relay_1_4".into()),
                 full_sensor: None,
                 full_state: "on".into(),
@@ -1214,9 +722,8 @@ mod tests {
     use crate::ha::DemoHaClient;
 
     #[tokio::test]
-    async fn low_ph_automatically_doses_athena_balance_with_recirc_and_restores_batch_ml() {
+    async fn dose_pump_with_recirc_enforces_recirc_and_restores_batch_number() {
         let demo = DemoHaClient::new_seeded();
-        // Set tank pH low: 5.35 (< 5.80 target min), recirculation power 245W (>= 80W interlock)
         demo.states
             .write()
             .await
@@ -1230,46 +737,25 @@ mod tests {
         let mut chem_eng = ChemistryEngine::new();
         chem_eng.settle_delay = Duration::from_millis(5);
 
-        let rt = RoomRuntimeState::default();
-        let dec = chem_eng
-            .evaluate_tank_need(&room, &rt, Some(5.35), Some(2.8), Some(80.0), Utc::now(), 0)
-            .await
-            .expect("Must trigger DosePhUp when pH 5.35 < 5.80!");
-
-        assert!(matches!(dec, ChemistryDecision::DosePhUp { .. }));
-
-        // Simulate tank pH rising to 5.96 as Balance mixes in
-        demo.states
-            .write()
-            .await
-            .get_mut("sensor.f2_feed_ph")
-            .unwrap()
-            .state = "5.96".into();
-
         let act = Actuator::new();
-        let out = chem_eng
-            .execute_decision(
+        let report = chem_eng
+            .dose_pump_with_recirc(
                 &demo,
                 &act,
                 &room,
-                dec,
-                Some("sensor.f2_feed_ph"),
-                Some("sensor.f2_feed_ec"),
+                "balance",
+                22.0,
+                0.0,
+                true,
                 false,
                 Some(0.03),
             )
-            .await;
+            .await
+            .expect("Balance dose with healthy recirc should succeed");
 
-        assert!(
-            out.success,
-            "Closed-loop Balance pH Up must succeed: {}",
-            out.summary
-        );
-        assert_eq!(out.code, "PH_UP_CORRECTED");
-        assert!(out.lock_ph_doser.is_none());
-        assert!(out.updated_ml_per_01_ph.is_some());
-
-        // Verify recirculation pump & valve were turned back OFF and batch number restored to 300.0!
+        assert!(!report.shadow);
+        assert_eq!(report.ml_dosed, 22.0);
+        assert_eq!(report.watts_confirmed, Some(245.0));
         assert_eq!(
             demo.read_entity("switch.f2_recirc_valve")
                 .await
@@ -1304,7 +790,7 @@ mod tests {
             .await
             .get_mut("sensor.f2_pump_power")
             .unwrap()
-            .state = "0.2".into(); // Recirc pump dead!
+            .state = "0.2".into();
 
         let mut room = crate::seed_demo_room();
         room.shadow = false;
@@ -1312,31 +798,89 @@ mod tests {
         let mut chem_eng = ChemistryEngine::new();
         chem_eng.settle_delay = Duration::from_millis(5);
 
-        let rt = RoomRuntimeState::default();
-        let dec = chem_eng
-            .evaluate_tank_need(&room, &rt, Some(5.30), Some(2.8), Some(80.0), Utc::now(), 0)
-            .await
-            .unwrap();
-
         let act = Actuator::new();
-        let out = chem_eng
-            .execute_decision(
+        let err = chem_eng
+            .dose_pump_with_recirc(
                 &demo,
                 &act,
                 &room,
-                dec,
-                Some("sensor.f2_feed_ph"),
-                None,
+                "balance",
+                15.0,
+                0.0,
+                true,
                 false,
                 Some(0.02),
             )
-            .await;
+            .await
+            .expect_err("Must abort when recirc pump draws < min watts");
 
-        assert!(!out.success);
-        assert_eq!(out.code, "CHEM_NO_CIRCULATION");
-        assert!(
-            out.dosed_pumps.is_empty(),
-            "Must NEVER inject Balance/Acid with 0W circulation!"
+        assert!(err.to_string().contains("Circulation interlock failed"));
+        assert_eq!(
+            demo.read_entity("number.f2_peri_balance_ml")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "300"
         );
+    }
+
+    #[tokio::test]
+    async fn hard_caps_reject_oversized_ph_or_macro_dose() {
+        let demo = DemoHaClient::new_seeded();
+        let room = crate::seed_demo_room();
+        let chem_eng = ChemistryEngine::new();
+        let act = Actuator::new();
+
+        // Single-dose pH cap (room cap is 35 mL)
+        let err1 = chem_eng
+            .dose_pump_with_recirc(
+                &demo,
+                &act,
+                &room,
+                "balance",
+                40.0,
+                0.0,
+                true,
+                false,
+                Some(0.01),
+            )
+            .await
+            .expect_err("Oversized pH dose must be rejected");
+        assert!(err1.to_string().contains("Single-dose fuse"));
+
+        // Daily pH budget cap (150 mL/day)
+        let err2 = chem_eng
+            .dose_pump_with_recirc(
+                &demo,
+                &act,
+                &room,
+                "balance",
+                20.0,
+                140.0,
+                true,
+                false,
+                Some(0.01),
+            )
+            .await
+            .expect_err("Daily pH budget must be rejected");
+        assert!(err2.to_string().contains("Daily budget fuse"));
+
+        // Single-dose macro cap (room cap is 500 mL)
+        let err3 = chem_eng
+            .dose_pump_with_recirc(
+                &demo,
+                &act,
+                &room,
+                "core",
+                600.0,
+                0.0,
+                true,
+                false,
+                Some(0.01),
+            )
+            .await
+            .expect_err("Oversized macro dose must be rejected");
+        assert!(err3.to_string().contains("Single-dose fuse"));
     }
 }

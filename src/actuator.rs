@@ -67,6 +67,12 @@ impl Actuator {
             .clone()
     }
 
+    /// Acquires the same per-pump mutex used by irrigation shots so recirculation and watering
+    /// never collide on shared main pumps.
+    pub async fn lock_pump(&self, pump_entity: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.pump_mutex(pump_entity).await.lock_owned().await
+    }
+
     pub async fn active_shots_snapshot(&self) -> Vec<ActiveShotInfo> {
         self.active_shots.read().await.values().cloned().collect()
     }
@@ -446,6 +452,13 @@ mod tests {
         }
         async fn list_services(&self) -> anyhow::Result<Vec<String>> {
             Ok(Vec::new())
+        }
+        async fn fetch_history(
+            &self,
+            _entity_ids: &[String],
+            hours: f64,
+        ) -> anyhow::Result<serde_json::Value> {
+            Ok(json!({ "window_hours": hours, "entities": {} }))
         }
     }
 

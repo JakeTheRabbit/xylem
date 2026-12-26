@@ -514,6 +514,7 @@ mod tests {
             name: "Flower 2".into(),
             enabled: true,
             shadow: false,
+            autonomy: crate::model::AutonomyMode::Observe,
             lights_on: "22:00".into(),
             lights_off: "10:00".into(),
             media_litres: 8.3,
@@ -523,6 +524,9 @@ mod tests {
                 pump: "switch.veg_main_pump".into(),
                 mainline: None,
                 max_shot_sec: 900,
+                pump_power_sensor: None,
+                backup_pump: None,
+                sensor_node_restarts: vec![],
                 zones: vec![ZoneConfig {
                     id: 1,
                     name: "Row 1".into(),
@@ -534,7 +538,6 @@ mod tests {
             },
             hard_stops: Default::default(),
             alerts: Default::default(),
-            self_heal: Default::default(),
             chemistry: Default::default(),
         }
     }

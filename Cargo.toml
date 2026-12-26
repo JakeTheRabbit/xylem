@@ -1,9 +1,9 @@
 [package]
 name = "xylem"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "First-principles P1/P2/P3 crop steering controller for Home Assistant — zero custom entities, 3 hard stops, Athena physics."
+description = "First-principles P1/P2/P3 crop steering controller with a deterministic Rust spinal cord and Frontier AI Brain."
 
 [[bin]]
 name = "xylem"

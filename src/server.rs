@@ -16,17 +16,15 @@ use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
 use crate::actuator::{ActiveShotInfo, Actuator};
-use crate::chemistry::{
-    ActiveChemistryJob, ChemistryDecision, ChemistryEngine, auto_discover_rooms_from_ha,
-};
+use crate::brain::{BRAIN_CONFIG_KEY, BrainEngine, default_playbook_md};
+use crate::chemistry::{ActiveChemistryJob, ChemistryEngine, auto_discover_rooms_from_ha};
 use crate::engine::{self, SensorReading, ZoneEvaluation};
 use crate::ha::{EntityPickerItem, HaBackend, HaEntityState};
-use crate::healer::{HealAction, HealCommand, SelfHealer, resolve_probe, resolve_zone_vwc_healed};
 use crate::model::{
-    AthenaStrategy, CurvePreview, Phase, RoomConfig, RoomRuntimeState, StagePreset,
-    ZoneRuntimeState, simulate_24h,
+    AthenaStrategy, AutonomyMode, BrainConfigView, BrainRunRecord, CurvePreview, Phase, RoomConfig,
+    RoomRuntimeState, StagePreset, ZoneRuntimeState, simulate_24h,
 };
-use crate::safety::{ActiveAlert, HardStop, SafetyMonitor};
+use crate::safety::{ActiveAlert, HardStop, SafetyMonitor, read_zone_vwc, resolve_probe};
 use crate::store::{EventRecord, SamplePoint, ShotRecord, Store};
 
 #[derive(Embed)]
@@ -39,7 +37,6 @@ pub struct ManagedRoom {
     pub last_evals: BTreeMap<u32, ZoneEvaluation>,
     pub last_hard_stop: Option<HardStop>,
     pub last_alerts: Vec<ActiveAlert>,
-    pub last_remedy: Option<String>,
 }
 
 pub struct AppState {
@@ -48,8 +45,8 @@ pub struct AppState {
     pub ha: Arc<dyn HaBackend>,
     pub actuator: Arc<Actuator>,
     pub chemistry: Arc<ChemistryEngine>,
+    pub brain: Arc<BrainEngine>,
     pub safety: Mutex<SafetyMonitor>,
-    pub healer: Mutex<SelfHealer>,
     pub rooms: RwLock<BTreeMap<String, ManagedRoom>>,
     pub ha_states: RwLock<HashMap<String, HaEntityState>>,
     pub tx: broadcast::Sender<String>,
@@ -65,7 +62,6 @@ pub struct ZoneLiveView {
     pub vwc: Option<f64>,
     pub ec: Option<f64>,
     pub sensor_status: SensorReading,
-    pub peer_healed_note: Option<String>,
     pub isolated_fault: Option<String>,
     pub eval: Option<ZoneEvaluation>,
     pub runtime: ZoneRuntimeState,
@@ -80,10 +76,8 @@ pub struct RoomLiveView {
     pub config: RoomConfig,
     pub effective_shadow: bool,
     pub hard_stop: Option<HardStop>,
-    pub active_remedy: Option<String>,
     pub active_chemistry: Option<ActiveChemistryJob>,
-    pub ph_doser_locked: Option<String>,
-    pub learned_ml_per_01_ph: Option<f64>,
+    pub latest_brain_run: Option<BrainRunRecord>,
     pub alerts: Vec<ActiveAlert>,
     pub active_shot: Option<ActiveShotInfo>,
     pub feed_ec: Option<f64>,
@@ -103,6 +97,7 @@ pub struct SystemSnapshot {
     pub global_shadow: bool,
     pub ha_mode: &'static str,
     pub ha_connected: bool,
+    pub brain_configured: bool,
     pub now_utc: String,
     pub rooms: Vec<RoomLiveView>,
 }
@@ -112,6 +107,8 @@ impl AppState {
         let ha_states = self.ha_states.read().await;
         let active_shots = self.actuator.active_shots_snapshot().await;
         let rooms_guard = self.rooms.read().await;
+        let brain_cfg = BrainEngine::load_config(&self.store);
+        let recent_brain = self.store.recent_brain_runs(25).unwrap_or_default();
 
         let mut rooms_out = Vec::with_capacity(rooms_guard.len());
         for (id, mr) in rooms_guard.iter() {
@@ -119,14 +116,14 @@ impl AppState {
             let active_shot = active_shots.iter().find(|s| &s.room_id == id).cloned();
             let resolved_ec = resolve_probe(
                 cfg.alerts.feed_ec.as_ref().map(|b| b.entity.as_str()),
-                cfg.self_heal.backup_feed_ec.as_deref(),
+                cfg.alerts.backup_feed_ec.as_deref(),
                 0.05,
                 15.0,
                 &ha_states,
             );
             let resolved_ph = resolve_probe(
                 cfg.alerts.feed_ph.as_ref().map(|b| b.entity.as_str()),
-                cfg.self_heal.backup_feed_ph.as_deref(),
+                cfg.alerts.backup_feed_ph.as_deref(),
                 3.0,
                 10.5,
                 &ha_states,
@@ -140,7 +137,7 @@ impl AppState {
 
             let mut zones = Vec::with_capacity(cfg.hardware.zones.len());
             for z in &cfg.hardware.zones {
-                let (reading, peer_note) = resolve_zone_vwc_healed(cfg, z.id, &ha_states);
+                let reading = read_zone_vwc(z.vwc_sensor.as_deref(), &ha_states);
                 let ec = z
                     .ec_sensor
                     .as_deref()
@@ -156,7 +153,6 @@ impl AppState {
                     vwc: reading.live_vwc(),
                     ec,
                     sensor_status: reading,
-                    peer_healed_note: peer_note,
                     isolated_fault: mr.runtime.isolated_zones.get(&z.id).cloned(),
                     eval: mr.last_evals.get(&z.id).cloned(),
                     runtime: mr.runtime.zones.get(&z.id).cloned().unwrap_or_default(),
@@ -168,14 +164,16 @@ impl AppState {
             }
 
             let active_chemistry = self.chemistry.active_job(id).await;
+            let latest_brain_run = recent_brain
+                .iter()
+                .find(|r| r.room_id.as_deref() == Some(id.as_str()))
+                .cloned();
             rooms_out.push(RoomLiveView {
                 config: cfg.clone(),
                 effective_shadow: self.global_shadow || cfg.shadow,
                 hard_stop: mr.last_hard_stop.clone(),
-                active_remedy: mr.last_remedy.clone(),
                 active_chemistry,
-                ph_doser_locked: mr.runtime.ph_doser_locked.clone(),
-                learned_ml_per_01_ph: mr.runtime.learned_ml_per_01_ph,
+                latest_brain_run,
                 alerts: mr.last_alerts.clone(),
                 active_shot,
                 feed_ec: resolved_ec.map(|(v, _)| v),
@@ -195,6 +193,7 @@ impl AppState {
             global_shadow: self.global_shadow,
             ha_mode: self.ha.mode_label(),
             ha_connected: !ha_states.is_empty(),
+            brain_configured: !brain_cfg.api_key.trim().is_empty(),
             now_utc: Utc::now().to_rfc3339(),
             rooms: rooms_out,
         }
@@ -210,8 +209,9 @@ impl AppState {
         }
     }
 
-    /// Runs one deterministic pass across all rooms: refreshes HA states, evaluates the 3 Hard Stops,
-    /// emits non-blocking alerts, evaluates Athena P1/P2/P3 per zone, and spawns due shots.
+    /// Runs one deterministic Spinal Cord pass: refreshes HA states, checks the 3 Hard Stops,
+    /// emits non-blocking alerts (waking the Brain asynchronously when configured), evaluates
+    /// Athena P1/P2/P3 per zone, and spawns due shots.
     pub async fn tick_once(self: &Arc<Self>, record_samples: bool) {
         match self.ha.fetch_all_states().await {
             Ok(fresh) => {
@@ -224,56 +224,25 @@ impl AppState {
 
         let now = Utc::now();
         let ha_states = self.ha_states.read().await.clone();
-        type PendingChem = (
-            RoomConfig,
-            ChemistryDecision,
-            Option<String>,
-            Option<String>,
-            bool,
-        );
+        let brain_cfg = BrainEngine::load_config(&self.store);
+        let brain_can_wake =
+            brain_cfg.enabled && brain_cfg.wake_on_alerts && !brain_cfg.api_key.trim().is_empty();
+
         let mut to_spawn = Vec::new();
-        let mut chem_to_spawn: Vec<PendingChem> = Vec::new();
         let mut outbound_pushes: Vec<(String, String, String)> = Vec::new();
-        let mut heal_commands: Vec<(String, bool, HealAction)> = Vec::new();
+        let mut brain_wakes: Vec<(String, String, String)> = Vec::new();
 
         {
             let mut rooms = self.rooms.write().await;
             let mut safety = self.safety.lock().await;
-            let mut healer = self.healer.lock().await;
 
             for (room_id, mr) in rooms.iter_mut() {
                 let effective_shadow = self.global_shadow || mr.config.shadow;
                 let prev_fault = mr.runtime.latched_fault.clone();
 
-                // 1. Run Autonomous Self-Healer BEFORE deciding whether a blocker stops watering!
-                let heal_status =
-                    healer.evaluate_and_heal(&mr.config, &mut mr.runtime, &ha_states, now);
-                for act in &heal_status.actions {
-                    let _ = self
-                        .store
-                        .record_event(room_id, "heal", act.code, &act.description);
-                    if !effective_shadow && let Some(svc) = &mr.config.alerts.notify_service {
-                        outbound_pushes.push((
-                            svc.clone(),
-                            format!("Xylem Self-Heal: {}", mr.config.name),
-                            act.description.clone(),
-                        ));
-                    }
-                    heal_commands.push((room_id.clone(), effective_shadow, act.clone()));
-                }
-
-                let mut hard_stop =
+                let hard_stop =
                     safety.check_hard_stop(&mr.config, &mut mr.runtime, &ha_states, now);
-                if hard_stop.is_none()
-                    && let Some(tox_or_timeout) = &heal_status.hard_block
-                {
-                    hard_stop = Some(HardStop::HardwareFault {
-                        reason: tox_or_timeout.clone(),
-                        latched: mr.runtime.latched_fault.is_some(),
-                    });
-                }
 
-                // If a hard stop just latched or activated while a shot is running, cancel immediately
                 if hard_stop.is_some() && self.actuator.is_room_busy(room_id).await {
                     self.actuator.cancel_room(room_id).await;
                 }
@@ -293,7 +262,7 @@ impl AppState {
                     }
                 }
 
-                // Non-blocking alerts (never block watering!)
+                // Non-blocking alerts (never veto watering)
                 let alerts = safety.evaluate_alerts(&mr.config, &ha_states, now);
                 for al in &alerts {
                     if safety.should_push_notify(&al.key, now) {
@@ -310,63 +279,37 @@ impl AppState {
                     }
                 }
 
-                let clock = engine::now_photoperiod(&mr.config);
-                let room_busy = self.actuator.is_room_busy(room_id).await;
-                let mut chem_busy = self.chemistry.is_busy(room_id).await;
-
-                // Evaluate Closed-Loop Tank Chemistry Autopilot (Low pH -> Balance, High pH -> pH Down, Low/High EC)
-                let tank_pct = mr
-                    .config
-                    .alerts
-                    .tank_level_sensor
-                    .as_deref()
-                    .and_then(|eid| ha_states.get(eid))
-                    .and_then(|s| s.as_f64());
-                if hard_stop.is_none()
-                    && heal_status.hold_shots_briefly.is_none()
-                    && !room_busy
-                    && !chem_busy
-                    && let Some(dec) = self
-                        .chemistry
-                        .evaluate_tank_need(
-                            &mr.config,
-                            &mr.runtime,
-                            heal_status.resolved_feed_ph.map(|(v, _)| v),
-                            heal_status.resolved_feed_ec.map(|(v, _)| v),
-                            tank_pct,
-                            now,
-                            45, // steady for 45s before firing automatic closed-loop trim
-                        )
+                if brain_can_wake && !alerts.is_empty() {
+                    let alert_codes: Vec<&str> = alerts.iter().map(|a| a.code).collect();
+                    let wake_key = format!("{room_id}:{}", alert_codes.join(","));
+                    if self
+                        .brain
+                        .should_wake(&wake_key, brain_cfg.wake_debounce_min, now)
                         .await
-                {
-                    chem_busy = true;
-                    let ph_ent = if heal_status
-                        .resolved_feed_ph
-                        .map(|(_, b)| b)
-                        .unwrap_or(false)
                     {
-                        mr.config.self_heal.backup_feed_ph.clone()
-                    } else {
-                        mr.config.alerts.feed_ec.as_ref(); // keep borrow clean
-                        mr.config.alerts.feed_ph.as_ref().map(|b| b.entity.clone())
-                    };
-                    let ec_ent = if heal_status
-                        .resolved_feed_ec
-                        .map(|(_, b)| b)
-                        .unwrap_or(false)
-                    {
-                        mr.config.self_heal.backup_feed_ec.clone()
-                    } else {
-                        mr.config.alerts.feed_ec.as_ref().map(|b| b.entity.clone())
-                    };
-                    chem_to_spawn.push((mr.config.clone(), dec, ph_ent, ec_ent, effective_shadow));
+                        let summary = alerts
+                            .iter()
+                            .map(|a| format!("[{}] {}", a.code, a.message))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        brain_wakes.push((
+                            room_id.clone(),
+                            format!("alert:{}", alert_codes.join(",")),
+                            format!(
+                                "Active alerts fired on {} ({}). Diagnose root cause using get_room_dossier and get_ha_history before proposing or executing any action:\n{summary}",
+                                mr.config.name, room_id
+                            ),
+                        ));
+                    }
                 }
 
+                let clock = engine::now_photoperiod(&mr.config);
+                let room_busy = self.actuator.is_room_busy(room_id).await;
+                let chem_busy = self.chemistry.is_busy(room_id).await;
                 let mut queued_for_room = false;
 
                 for z in &mr.config.hardware.zones {
-                    let (reading, peer_note) =
-                        resolve_zone_vwc_healed(&mr.config, z.id, &ha_states);
+                    let reading = read_zone_vwc(z.vwc_sensor.as_deref(), &ha_states);
                     if record_samples {
                         let ec = z
                             .ec_sensor
@@ -386,9 +329,6 @@ impl AppState {
                     let prev_day = z_state.grow_day_key;
                     let mut ev =
                         engine::evaluate_zone(now, clock, &mr.config, z, &reading, z_state);
-                    if let Some(note) = peer_note {
-                        ev.status_line = format!("{} · {note}", ev.status_line);
-                    }
                     if z_state.grow_day_key != prev_day {
                         let _ = self.store.save_runtime(room_id, &mr.runtime);
                     }
@@ -397,12 +337,7 @@ impl AppState {
                         ev.status_line = stop.summary();
                         ev.fire = None;
                     } else if chem_busy {
-                        ev.status_line =
-                            "Waiting briefly: Tank Chemistry Autopilot dosing & recirculating"
-                                .into();
-                        ev.fire = None;
-                    } else if let Some(remedy_wait) = &heal_status.hold_shots_briefly {
-                        ev.status_line = remedy_wait.clone();
+                        ev.status_line = "Waiting briefly: tank dosing & recirculating".into();
                         ev.fire = None;
                     } else if let Some(iso_reason) = mr.runtime.isolated_zones.get(&z.id) {
                         ev.status_line = format!("Isolated: {iso_reason}");
@@ -426,44 +361,28 @@ impl AppState {
 
                 mr.last_hard_stop = hard_stop;
                 mr.last_alerts = alerts;
-                mr.last_remedy = heal_status.active_remedy;
             }
         }
 
-        // Execute autonomous self-healing hardware commands outside lock
-        for (room_id, shadow, act) in heal_commands {
-            if shadow {
-                info!(room = %room_id, code = act.code, "[SHADOW SELF-HEAL] {}", act.description);
-                continue;
-            }
-            info!(room = %room_id, code = act.code, "[SELF-HEAL] {}", act.description);
-            let res = match &act.command {
-                HealCommand::SetSwitch { entity, on } => self.ha.set_switch(entity, *on).await,
-                HealCommand::TriggerEntity { entity } => self.ha.trigger_entity(entity).await,
-            };
-            if let Err(e) = res {
-                warn!(room = %room_id, code = act.code, "Self-heal command failed: {e}");
-            }
-        }
-
-        // Dispatch outbound notifications outside lock
         for (svc, title, msg) in outbound_pushes {
             if let Err(e) = self.ha.send_notification(&svc, &title, &msg).await {
                 warn!("Push notification via {svc} failed: {e}");
             }
         }
 
-        // Spawn autonomous closed-loop chemistry tasks (pH Balance / pH Down / Core+Bloom EC boost / RO dilution)
-        for (room_cfg, decision, ph_ent, ec_ent, shadow) in chem_to_spawn {
-            let state_clone = Arc::clone(self);
+        for (room_id, trigger, prompt) in brain_wakes {
+            let st_clone = Arc::clone(self);
             tokio::spawn(async move {
-                state_clone
-                    .run_chemistry_task(room_cfg, decision, ph_ent, ec_ent, shadow)
-                    .await;
+                if let Err(e) = st_clone
+                    .brain
+                    .run_agent(&st_clone, Some(&room_id), &trigger, &prompt)
+                    .await
+                {
+                    warn!(room = %room_id, trigger = %trigger, "Auto Brain wake failed: {e}");
+                }
             });
         }
 
-        // Spawn due shots (one per room per tick; shared-pump rooms serialize automatically inside Actuator)
         for (room_cfg, zone_cfg, req, vwc_before, shadow) in to_spawn {
             let state_clone = Arc::clone(self);
             tokio::spawn(async move {
@@ -508,8 +427,8 @@ impl AppState {
                 zone_cfg.id,
                 &zone_cfg.name,
                 &room_cfg.hardware.pump,
-                room_cfg.self_heal.backup_pump.as_deref(),
-                room_cfg.self_heal.pump_power_sensor.as_deref(),
+                room_cfg.hardware.backup_pump.as_deref(),
+                room_cfg.hardware.pump_power_sensor.as_deref(),
                 room_cfg.hardware.mainline.as_deref(),
                 &zone_cfg.valve,
                 phase,
@@ -554,7 +473,7 @@ impl AppState {
                 for note in &outcome.healed_notes {
                     let _ = self
                         .store
-                        .record_event(&room_id, "heal", "ACTUATOR_HEALED", note);
+                        .record_event(&room_id, "info", "ACTUATOR_RETRY", note);
                 }
                 if let Some(open_fault) = &outcome.zone_open_fault {
                     mr.runtime
@@ -604,76 +523,6 @@ impl AppState {
 
         self.broadcast_state().await;
     }
-
-    pub async fn run_chemistry_task(
-        self: Arc<Self>,
-        room_cfg: RoomConfig,
-        decision: ChemistryDecision,
-        ph_ent: Option<String>,
-        ec_ent: Option<String>,
-        shadow: bool,
-    ) {
-        let room_id = room_cfg.id.clone();
-        let outcome = self
-            .chemistry
-            .execute_decision(
-                self.ha.as_ref(),
-                &self.actuator,
-                &room_cfg,
-                decision,
-                ph_ent.as_deref(),
-                ec_ent.as_deref(),
-                shadow,
-                None,
-            )
-            .await;
-
-        let severity = if outcome.success { "heal" } else { "warning" };
-        let _ = self
-            .store
-            .record_event(&room_id, severity, outcome.code, &outcome.summary);
-
-        let mut push_msg = None;
-        {
-            let mut rooms = self.rooms.write().await;
-            if let Some(mr) = rooms.get_mut(&room_id) {
-                for (pid, ml_used) in &outcome.dosed_pumps {
-                    if let Some(p) = mr.config.chemistry.pumps.iter_mut().find(|p| &p.id == pid) {
-                        p.stock_remaining_ml = (p.stock_remaining_ml - ml_used).max(0.0);
-                    }
-                }
-                if let Some(learned) = outcome.updated_ml_per_01_ph {
-                    mr.runtime.learned_ml_per_01_ph = Some(learned);
-                }
-                if let Some(lock_reason) = outcome.lock_ph_doser {
-                    mr.runtime.ph_doser_locked = Some(lock_reason);
-                }
-                if outcome.reset_ph_episode {
-                    mr.runtime.ph_tries_this_episode = 0;
-                } else if outcome.code.starts_with("PH_") {
-                    mr.runtime.ph_tries_this_episode += 1;
-                }
-                if outcome.reset_ec_episode {
-                    mr.runtime.ec_tries_this_episode = 0;
-                } else if outcome.code.starts_with("EC_") {
-                    mr.runtime.ec_tries_this_episode += 1;
-                }
-                let _ = self.store.save_room(&mr.config, &mr.runtime);
-                if !shadow && let Some(svc) = &mr.config.alerts.notify_service {
-                    push_msg = Some((
-                        svc.clone(),
-                        format!("Xylem Chemistry: {}", mr.config.name),
-                        outcome.summary.clone(),
-                    ));
-                }
-            }
-        }
-
-        if let Some((svc, title, msg)) = push_msg {
-            let _ = self.ha.send_notification(&svc, &title, &msg).await;
-        }
-        self.broadcast_state().await;
-    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -684,14 +533,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/preview", post(api_preview))
         .route("/api/rooms/{id}", put(api_put_room).delete(api_delete_room))
         .route("/api/rooms/{id}/toggle", post(api_toggle_room))
+        .route("/api/rooms/{id}/autonomy", post(api_set_autonomy))
         .route("/api/rooms/{id}/stage", post(api_set_stage))
         .route("/api/rooms/{id}/shot", post(api_manual_shot))
         .route("/api/rooms/{id}/stop", post(api_stop_room))
         .route("/api/rooms/{id}/clear-fault", post(api_clear_fault))
         .route("/api/rooms/{id}/dose", post(api_manual_dose))
-        .route("/api/rooms/{id}/auto-trim", post(api_trigger_trim_now))
-        .route("/api/rooms/{id}/unlock-ph", post(api_unlock_ph))
         .route("/api/rooms/{id}/history", get(api_room_history))
+        .route("/api/brain", get(api_get_brain))
+        .route("/api/brain/config", put(api_put_brain_config))
+        .route("/api/brain/chat", post(api_brain_chat))
+        .route("/api/brain/wake/{id}", post(api_brain_wake))
         .route("/api/events/{id}/ack", post(api_ack_event))
         .route("/api/ha/entities", get(api_ha_entities))
         .route("/api/ha/auto-import", post(api_ha_auto_import))
@@ -751,7 +603,6 @@ async fn api_put_room(
                 last_evals: BTreeMap::new(),
                 last_hard_stop: None,
                 last_alerts: Vec::new(),
-                last_remedy: None,
             },
         );
     }
@@ -803,6 +654,37 @@ async fn api_toggle_room(
     }
     st.tick_once(false).await;
     Ok(Json(json!({ "ok": true, "enabled": req.enabled })))
+}
+
+#[derive(Deserialize)]
+struct AutonomyReq {
+    mode: AutonomyMode,
+}
+
+async fn api_set_autonomy(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<AutonomyReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    {
+        let mut rooms = st.rooms.write().await;
+        let Some(mr) = rooms.get_mut(&id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Room not found" })),
+            ));
+        };
+        mr.config.autonomy = req.mode;
+        let _ = st.store.save_room(&mr.config, &mr.runtime);
+        let _ = st.store.record_event(
+            &id,
+            "brain",
+            "AUTONOMY_CHANGED",
+            &format!("Frontier Brain autonomy set to {}", req.mode.as_str()),
+        );
+    }
+    st.broadcast_state().await;
+    Ok(Json(json!({ "ok": true, "mode": req.mode.as_str() })))
 }
 
 #[derive(Deserialize)]
@@ -950,11 +832,7 @@ async fn api_clear_fault(
             ));
         };
         mr.runtime.latched_fault = None;
-        mr.runtime.ph_doser_locked = None;
-        mr.runtime.ph_tries_this_episode = 0;
-        mr.runtime.ec_tries_this_episode = 0;
         mr.runtime.isolated_zones.clear();
-        st.healer.lock().await.reset_room(&id);
         let _ = st.store.save_runtime(&id, &mr.runtime);
         let _ = st.store.record_event(
             &id,
@@ -977,6 +855,7 @@ async fn api_ack_event(State(st): State<Arc<AppState>>, Path(event_id): Path<i64
 struct ManualDoseReq {
     pump_id: String,
     ml: f64,
+    with_recirc: Option<bool>,
 }
 
 async fn api_manual_dose(
@@ -984,160 +863,7 @@ async fn api_manual_dose(
     Path(id): Path<String>,
     Json(req): Json<ManualDoseReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let ml = req.ml.clamp(0.5, 2500.0);
-    let (pump, shadow, room_name) = {
-        let rooms = st.rooms.read().await;
-        let Some(mr) = rooms.get(&id) else {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Room not found" })),
-            ));
-        };
-        let Some(p) = mr
-            .config
-            .chemistry
-            .pumps
-            .iter()
-            .find(|p| p.id == req.pump_id)
-            .cloned()
-        else {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Peristaltic pump not found" })),
-            ));
-        };
-        (
-            p,
-            st.global_shadow || mr.config.shadow,
-            mr.config.name.clone(),
-        )
-    };
-
-    if !shadow
-        && let Err(e) = ChemistryEngine::dose_peri_pump(
-            st.ha.as_ref(),
-            &pump,
-            ml,
-            std::time::Duration::from_millis(300),
-        )
-        .await
-    {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": e.to_string() })),
-        ));
-    }
-
-    {
-        let mut rooms = st.rooms.write().await;
-        if let Some(mr) = rooms.get_mut(&id) {
-            if let Some(p) = mr
-                .config
-                .chemistry
-                .pumps
-                .iter_mut()
-                .find(|p| p.id == pump.id)
-            {
-                p.stock_remaining_ml = (p.stock_remaining_ml - ml).max(0.0);
-            }
-            let _ = st.store.save_room(&mr.config, &mr.runtime);
-        }
-    }
-
-    let _ = st.store.record_event(
-        &id,
-        "heal",
-        "MANUAL_DOSE",
-        &format!(
-            "{}Dosed {ml:.1} mL of {} in {room_name}",
-            if shadow { "[Shadow] " } else { "" },
-            pump.name
-        ),
-    );
-    st.broadcast_state().await;
-    Ok(Json(json!({ "ok": true, "ml": ml })))
-}
-
-async fn api_trigger_trim_now(
-    State(st): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if st.chemistry.is_busy(&id).await {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "Chemistry job already running" })),
-        ));
-    }
-    let ha_states = st.ha_states.read().await.clone();
-    let (room_cfg, decision, ph_ent, ec_ent, shadow) = {
-        let rooms = st.rooms.read().await;
-        let Some(mr) = rooms.get(&id) else {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Room not found" })),
-            ));
-        };
-        let ph = resolve_probe(
-            mr.config.alerts.feed_ph.as_ref().map(|b| b.entity.as_str()),
-            mr.config.self_heal.backup_feed_ph.as_deref(),
-            3.0,
-            10.5,
-            &ha_states,
-        )
-        .map(|(v, _)| v);
-        let ec = resolve_probe(
-            mr.config.alerts.feed_ec.as_ref().map(|b| b.entity.as_str()),
-            mr.config.self_heal.backup_feed_ec.as_deref(),
-            0.05,
-            15.0,
-            &ha_states,
-        )
-        .map(|(v, _)| v);
-        let tank_pct = mr
-            .config
-            .alerts
-            .tank_level_sensor
-            .as_deref()
-            .and_then(|eid| ha_states.get(eid))
-            .and_then(|s| s.as_f64());
-
-        let Some(dec) = st
-            .chemistry
-            .evaluate_tank_need(&mr.config, &mr.runtime, ph, ec, tank_pct, Utc::now(), 0)
-            .await
-        else {
-            return Ok(Json(json!({
-                "ok": true,
-                "action": "none",
-                "message": "Tank pH and EC are already inside target bands"
-            })));
-        };
-        let ph_e = mr.config.alerts.feed_ph.as_ref().map(|b| b.entity.clone());
-        let ec_e = mr.config.alerts.feed_ec.as_ref().map(|b| b.entity.clone());
-        (
-            mr.config.clone(),
-            dec,
-            ph_e,
-            ec_e,
-            st.global_shadow || mr.config.shadow,
-        )
-    };
-
-    let st_clone = Arc::clone(&st);
-    tokio::spawn(async move {
-        st_clone
-            .run_chemistry_task(room_cfg, decision, ph_ent, ec_ent, shadow)
-            .await;
-    });
-
-    Ok(Json(json!({ "ok": true, "action": "started" })))
-}
-
-async fn api_unlock_ph(
-    State(st): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    {
+    let (room_cfg, shadow, already_dosed) = {
         let mut rooms = st.rooms.write().await;
         let Some(mr) = rooms.get_mut(&id) else {
             return Err((
@@ -1145,18 +871,197 @@ async fn api_unlock_ph(
                 Json(json!({ "error": "Room not found" })),
             ));
         };
-        mr.runtime.ph_doser_locked = None;
-        mr.runtime.ph_tries_this_episode = 0;
-        let _ = st.store.save_runtime(&id, &mr.runtime);
-        let _ = st.store.record_event(
-            &id,
-            "info",
-            "PH_UNLOCKED",
-            "Operator unlocked closed-loop pH Autopilot",
-        );
+        let day_key = engine::now_photoperiod(&mr.config).grow_day_key;
+        if mr.runtime.daily_dose_day_key != day_key {
+            mr.runtime.daily_dose_day_key = day_key;
+            mr.runtime.daily_dosed_ml.clear();
+        }
+        let dosed = mr
+            .runtime
+            .daily_dosed_ml
+            .get(&req.pump_id)
+            .copied()
+            .unwrap_or(0.0);
+        (
+            mr.config.clone(),
+            st.global_shadow || mr.config.shadow,
+            dosed,
+        )
+    };
+
+    let report = st
+        .chemistry
+        .dose_pump_with_recirc(
+            st.ha.as_ref(),
+            &st.actuator,
+            &room_cfg,
+            &req.pump_id,
+            req.ml,
+            already_dosed,
+            req.with_recirc.unwrap_or(true),
+            shadow,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })?;
+
+    if !report.shadow {
+        let mut rooms = st.rooms.write().await;
+        if let Some(mr) = rooms.get_mut(&id) {
+            *mr.runtime
+                .daily_dosed_ml
+                .entry(req.pump_id.clone())
+                .or_insert(0.0) += report.ml_dosed;
+            if let Some(p) = mr
+                .config
+                .chemistry
+                .pumps
+                .iter_mut()
+                .find(|p| p.id == req.pump_id)
+            {
+                p.stock_remaining_ml = (p.stock_remaining_ml - report.ml_dosed).max(0.0);
+            }
+            let _ = st.store.save_room(&mr.config, &mr.runtime);
+        }
     }
+
+    let _ = st
+        .store
+        .record_event(&id, "info", "MANUAL_DOSE", &report.summary);
     st.broadcast_state().await;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "report": report })))
+}
+
+#[derive(Serialize)]
+struct BrainStateResponse {
+    config: BrainConfigView,
+    runs: Vec<BrainRunRecord>,
+    default_playbook_md: String,
+}
+
+async fn api_get_brain(State(st): State<Arc<AppState>>) -> Json<BrainStateResponse> {
+    let cfg = BrainEngine::load_config(&st.store);
+    let runs = st.store.recent_brain_runs(40).unwrap_or_default();
+    Json(BrainStateResponse {
+        config: cfg.to_view(),
+        runs,
+        default_playbook_md: default_playbook_md(),
+    })
+}
+
+#[derive(Deserialize)]
+struct BrainConfigUpdate {
+    enabled: bool,
+    provider: String,
+    model: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    playbook_md: String,
+    wake_on_alerts: bool,
+    wake_debounce_min: u32,
+}
+
+async fn api_put_brain_config(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<BrainConfigUpdate>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut cfg = BrainEngine::load_config(&st.store);
+    cfg.enabled = req.enabled;
+    cfg.provider = if req.provider == "openai_compatible" {
+        "openai_compatible".into()
+    } else {
+        "anthropic".into()
+    };
+    cfg.model = if req.model.trim().is_empty() {
+        if cfg.provider == "openai_compatible" {
+            "gpt-4.1".into()
+        } else {
+            "claude-sonnet-4-5".into()
+        }
+    } else {
+        req.model.trim().to_string()
+    };
+    cfg.base_url = req.base_url.trim().to_string();
+    if req.clear_api_key {
+        cfg.api_key.clear();
+    } else if let Some(k) = req.api_key.as_deref().map(str::trim)
+        && !k.is_empty()
+    {
+        cfg.api_key = k.to_string();
+    }
+    cfg.playbook_md = if req.playbook_md.trim().is_empty() {
+        default_playbook_md()
+    } else {
+        req.playbook_md
+    };
+    cfg.wake_on_alerts = req.wake_on_alerts;
+    cfg.wake_debounce_min = req.wake_debounce_min.clamp(1, 240);
+
+    st.store.set_setting(BRAIN_CONFIG_KEY, &cfg).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    st.broadcast_state().await;
+    Ok(Json(json!({ "ok": true, "config": cfg.to_view() })))
+}
+
+#[derive(Deserialize)]
+struct BrainChatReq {
+    room_id: Option<String>,
+    message: String,
+}
+
+async fn api_brain_chat(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<BrainChatReq>,
+) -> Result<Json<BrainRunRecord>, (StatusCode, Json<Value>)> {
+    if req.message.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Message cannot be empty" })),
+        ));
+    }
+    let rec = st
+        .brain
+        .run_agent(&st, req.room_id.as_deref(), "user_chat", req.message.trim())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(rec))
+}
+
+async fn api_brain_wake(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<BrainRunRecord>, (StatusCode, Json<Value>)> {
+    let prompt = format!(
+        "Run a complete health and crop-steering diagnosis for room '{id}'. Call get_room_dossier first, then check get_ha_history for feed EC, feed pH, backup probes, and any active dosing/tank entities over the past 12 hours. Follow the Playbook laws and report exact findings and recommended next step."
+    );
+    let rec = st
+        .brain
+        .run_agent(&st, Some(&id), "manual_diagnose", &prompt)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(rec))
 }
 
 async fn api_ha_auto_import(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -1174,10 +1079,10 @@ async fn api_ha_auto_import(State(st): State<Arc<AppState>>) -> Json<Value> {
             let _ = st.store.save_room(&cfg, &rt);
             let _ = st.store.record_event(
                 &id,
-                "heal",
+                "info",
                 "AUTO_DISCOVERED",
                 &format!(
-                    "Auto-imported '{}' hardware, probes & Athena peristaltic pumps from Home Assistant",
+                    "Auto-imported '{}' hardware, probes & Athena peristaltic pumps from Home Assistant (shadow + observe)",
                     cfg.name
                 ),
             );
@@ -1189,7 +1094,6 @@ async fn api_ha_auto_import(State(st): State<Arc<AppState>>) -> Json<Value> {
                     last_evals: BTreeMap::new(),
                     last_hard_stop: None,
                     last_alerts: Vec::new(),
-                    last_remedy: None,
                 },
             );
             imported_ids.push(id);
@@ -1312,7 +1216,7 @@ async fn static_handler(uri: Uri) -> Response {
 mod tests {
     use super::*;
     use crate::ha::DemoHaClient;
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use tower::ServiceExt;
 
@@ -1327,8 +1231,8 @@ mod tests {
             ha,
             actuator: Arc::new(Actuator::new()),
             chemistry: Arc::new(ChemistryEngine::new()),
+            brain: Arc::new(BrainEngine::new()),
             safety: Mutex::new(SafetyMonitor::default()),
-            healer: Mutex::new(SelfHealer::default()),
             rooms: RwLock::new(BTreeMap::new()),
             ha_states: RwLock::new(HashMap::new()),
             tx,
@@ -1358,7 +1262,7 @@ mod tests {
             .unwrap();
         assert_eq!(res_ui.status(), StatusCode::OK);
 
-        // 3. Create room via PUT /api/rooms/f2 — stays enabled (never disarms!)
+        // 3. Create room via PUT /api/rooms/f2
         let cfg = crate::seed_demo_room();
         let res_put = app
             .clone()
@@ -1374,11 +1278,69 @@ mod tests {
             .unwrap();
         assert_eq!(res_put.status(), StatusCode::OK);
 
-        let snap = st.build_snapshot().await;
-        assert_eq!(snap.rooms.len(), 1);
-        assert!(snap.rooms[0].config.enabled);
+        // 4. Switch autonomy mode
+        let res_auto = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/rooms/f2/autonomy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"mode":"assisted"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_auto.status(), StatusCode::OK);
+        assert_eq!(
+            st.build_snapshot().await.rooms[0].config.autonomy,
+            AutonomyMode::Assisted
+        );
 
-        // 4. Switch preset stage to Stretch
+        // 5. Save brain config with secret key & verify GET /api/brain masks it
+        let res_bc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/brain/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "enabled": true,
+                            "provider": "anthropic",
+                            "model": "claude-sonnet-4-5",
+                            "base_url": "",
+                            "api_key": "sk-ant-top-secret-4321",
+                            "playbook_md": "# Custom Playbook",
+                            "wake_on_alerts": true,
+                            "wake_debounce_min": 10
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bc.status(), StatusCode::OK);
+
+        let res_get_bc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/brain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_get_bc.status(), StatusCode::OK);
+        let body = to_bytes(res_get_bc.into_body(), 1024 * 1024).await.unwrap();
+        let body_str = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body_str.contains("sk-ant-top-secret"));
+        assert!(body_str.contains("...4321"));
+
+        // 6. Switch preset stage to Stretch
         let res_stage = app
             .clone()
             .oneshot(

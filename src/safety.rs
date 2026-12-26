@@ -82,18 +82,8 @@ impl SafetyMonitor {
             }
         }
 
-        // 2c. Physical low-tank float switch:
-        //     When Self-Heal has a `refill_action` configured and enabled, `SelfHealer` triggers
-        //     auto-refill and holds shots briefly rather than locking in a HardStop!
-        let self_healing_refill = room.self_heal.enabled
-            && room
-                .self_heal
-                .refill_action
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-        if !self_healing_refill
-            && let Some(fl) = &room.hard_stops.low_float
+        // 2c. Physical low-tank float switch (protects pump from running dry)
+        if let Some(fl) = &room.hard_stops.low_float
             && !fl.entity.trim().is_empty()
         {
             match ha_states.get(&fl.entity) {
@@ -154,20 +144,47 @@ impl SafetyMonitor {
     ) -> Vec<ActiveAlert> {
         let mut out = Vec::new();
 
+        // Low tank float alert (wakes Brain even while HardStop protects pump)
+        if let Some(fl) = &room.hard_stops.low_float
+            && !fl.entity.trim().is_empty()
+            && let Some(st) = ha_states.get(&fl.entity)
+            && st.is_available()
+            && st.state.eq_ignore_ascii_case(&fl.trip_state)
+        {
+            out.push(ActiveAlert {
+                key: format!("{}:low_tank", room.id),
+                code: "LOW_TANK",
+                message: format!(
+                    "{}: Low tank float ({}) tripped ('{}') — pump protected until tank refills.",
+                    room.name, fl.entity, st.state
+                ),
+            });
+        }
+
         // Feed EC band check — NEVER blocks watering (fixes the F2 Week 9 flush 2.1 EC starvation bug!)
         if let Some(ec_cfg) = &room.alerts.feed_ec
             && !ec_cfg.entity.trim().is_empty()
         {
-            match ha_states.get(&ec_cfg.entity).and_then(|s| s.as_f64()) {
-                Some(v) if v < ec_cfg.min || v > ec_cfg.max => {
+            match resolve_probe(
+                Some(ec_cfg.entity.as_str()),
+                room.alerts.backup_feed_ec.as_deref(),
+                0.05,
+                15.0,
+                ha_states,
+            ) {
+                Some((v, used_backup)) if v < ec_cfg.min || v > ec_cfg.max => {
                     out.push(ActiveAlert {
-                            key: format!("{}:feed_ec", room.id),
-                            code: "FEED_EC",
-                            message: format!(
-                                "{}: Feed EC reads {:.2} mS/cm (target {:.2}–{:.2}). Watering continues.",
-                                room.name, v, ec_cfg.min, ec_cfg.max
-                            ),
-                        });
+                        key: format!("{}:feed_ec", room.id),
+                        code: "FEED_EC",
+                        message: format!(
+                            "{}: Feed EC{} reads {:.2} mS/cm (target {:.2}–{:.2}). Watering continues.",
+                            room.name,
+                            if used_backup { " (backup probe)" } else { "" },
+                            v,
+                            ec_cfg.min,
+                            ec_cfg.max
+                        ),
+                    });
                 }
                 None => {
                     out.push(ActiveAlert {
@@ -187,14 +204,24 @@ impl SafetyMonitor {
         if let Some(ph_cfg) = &room.alerts.feed_ph
             && !ph_cfg.entity.trim().is_empty()
         {
-            match ha_states.get(&ph_cfg.entity).and_then(|s| s.as_f64()) {
-                Some(v) if v < ph_cfg.min || v > ph_cfg.max => {
+            match resolve_probe(
+                Some(ph_cfg.entity.as_str()),
+                room.alerts.backup_feed_ph.as_deref(),
+                3.0,
+                10.5,
+                ha_states,
+            ) {
+                Some((v, used_backup)) if v < ph_cfg.min || v > ph_cfg.max => {
                     out.push(ActiveAlert {
                         key: format!("{}:feed_ph", room.id),
                         code: "FEED_PH",
                         message: format!(
-                            "{}: Feed pH reads {:.2} (target {:.2}–{:.2}). Watering continues.",
-                            room.name, v, ph_cfg.min, ph_cfg.max
+                            "{}: Feed pH{} reads {:.2} (target {:.2}–{:.2}). Watering continues.",
+                            room.name,
+                            if used_backup { " (backup probe)" } else { "" },
+                            v,
+                            ph_cfg.min,
+                            ph_cfg.max
                         ),
                     });
                 }
@@ -288,6 +315,29 @@ impl SafetyMonitor {
     }
 }
 
+/// Read-only primary/backup probe selector. Returns `(reading, used_backup)`.
+pub fn resolve_probe(
+    primary: Option<&str>,
+    backup: Option<&str>,
+    min_plausible: f64,
+    max_plausible: f64,
+    ha_states: &HashMap<String, HaEntityState>,
+) -> Option<(f64, bool)> {
+    if let Some(eid) = primary.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(v) = ha_states.get(eid).and_then(|s| s.as_f64())
+        && (min_plausible..=max_plausible).contains(&v)
+    {
+        return Some((v, false));
+    }
+    if let Some(eid) = backup.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(v) = ha_states.get(eid).and_then(|s| s.as_f64())
+        && (min_plausible..=max_plausible).contains(&v)
+    {
+        return Some((v, true));
+    }
+    None
+}
+
 pub fn read_zone_vwc(
     entity_id: Option<&str>,
     ha_states: &HashMap<String, HaEntityState>,
@@ -324,6 +374,7 @@ mod tests {
             name: "F2".into(),
             enabled: true,
             shadow: false,
+            autonomy: crate::model::AutonomyMode::Observe,
             lights_on: "22:00".into(),
             lights_off: "10:00".into(),
             media_litres: 8.3,
@@ -333,6 +384,9 @@ mod tests {
                 pump: "switch.veg_main_pump".into(),
                 mainline: None,
                 max_shot_sec: 900,
+                pump_power_sensor: None,
+                backup_pump: None,
+                sensor_node_restarts: vec![],
                 zones: vec![ZoneConfig {
                     id: 1,
                     name: "Row 1".into(),
@@ -356,12 +410,13 @@ mod tests {
                     min: 2.6,
                     max: 3.5,
                 }),
+                backup_feed_ec: None,
                 feed_ph: None,
+                backup_feed_ph: None,
                 tank_level_sensor: None,
                 sump_power: None,
                 notify_service: None,
             },
-            self_heal: Default::default(),
             chemistry: Default::default(),
         }
     }

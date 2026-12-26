@@ -14,7 +14,7 @@ COPY --from=source /src/web /src/web
 WORKDIR /src/web
 RUN npm ci && npm run build
 
-FROM rust:1.100.1-bookworm AS rust
+FROM rust:1-bookworm AS rust
 COPY --from=source /src /src
 COPY --from=web /src/web/dist /src/web/dist
 WORKDIR /src

@@ -1,6 +1,7 @@
 export type StagePreset = "veg" | "stretch" | "bulk" | "finish" | "custom";
 export type SensorDeadMode = "timed_p1" | "timed_p1_and_p2" | "hold_alert";
 export type Phase = "p1_ramp" | "p2_maintain" | "p3_dryback";
+export type AutonomyMode = "observe" | "assisted" | "autopilot";
 export type PumpRole =
   | "balance_ph_up"
   | "ph_down"
@@ -39,6 +40,9 @@ export interface HardwareConfig {
   pump: string;
   mainline?: string | null;
   max_shot_sec: number;
+  pump_power_sensor?: string | null;
+  backup_pump?: string | null;
+  sensor_node_restarts: string[];
   zones: ZoneConfig[];
 }
 
@@ -67,30 +71,12 @@ export interface SumpAlertConfig {
 
 export interface AlertsOnlyConfig {
   feed_ec?: BandAlertConfig | null;
+  backup_feed_ec?: string | null;
   feed_ph?: BandAlertConfig | null;
+  backup_feed_ph?: string | null;
   tank_level_sensor?: string | null;
   sump_power?: SumpAlertConfig | null;
   notify_service?: string | null;
-}
-
-export interface SelfHealConfig {
-  enabled: boolean;
-  refill_action?: string | null;
-  full_float_entity?: string | null;
-  max_fill_min: number;
-  auto_clear_zombie_holds: boolean;
-  zombie_hold_min: number;
-  backup_feed_ec?: string | null;
-  backup_feed_ph?: string | null;
-  ph_down_action?: string | null;
-  ph_up_action?: string | null;
-  mix_wait_min: number;
-  toxic_ph_min: number;
-  toxic_ph_max: number;
-  peer_row_vwc_inference: boolean;
-  sensor_node_restarts: string[];
-  pump_power_sensor?: string | null;
-  backup_pump?: string | null;
 }
 
 export interface PeriPumpConfig {
@@ -107,23 +93,19 @@ export interface PeriPumpConfig {
 }
 
 export interface TankChemistryConfig {
-  autopilot_enabled: boolean;
   tank_size_l: number;
   mix_pump?: string | null;
   mix_valve?: string | null;
   mix_power_sensor?: string | null;
   mix_min_watts: number;
   mix_minutes: number;
-  auto_ph_enabled: boolean;
   target_ph_min: number;
   target_ph_max: number;
-  ml_per_01_ph: number;
   max_ph_dose_ml: number;
-  max_tries_per_episode: number;
-  auto_ec_enabled: boolean;
+  max_macro_dose_ml: number;
   target_ec_min: number;
   target_ec_max: number;
-  ml_per_01_ec_total: number;
+  refill_action?: string | null;
   fill_valve?: string | null;
   full_sensor?: string | null;
   full_state: string;
@@ -135,6 +117,7 @@ export interface RoomConfig {
   name: string;
   enabled: boolean;
   shadow: boolean;
+  autonomy: AutonomyMode;
   lights_on: string;
   lights_off: string;
   media_litres: number;
@@ -143,7 +126,6 @@ export interface RoomConfig {
   hardware: HardwareConfig;
   hard_stops: HardStopsConfig;
   alerts: AlertsOnlyConfig;
-  self_heal: SelfHealConfig;
   chemistry: TankChemistryConfig;
 }
 
@@ -216,7 +198,6 @@ export interface ZoneLiveView {
     | { kind: "unmapped" }
     | { kind: "live"; detail: number }
     | { kind: "offline"; detail: string };
-  peer_healed_note?: string | null;
   isolated_fault?: string | null;
   eval?: ZoneEvaluation | null;
   runtime: ZoneRuntimeState;
@@ -277,14 +258,72 @@ export interface EventRecord {
   acked: boolean;
 }
 
+export interface BrainToolCallLog {
+  tool: string;
+  input: Record<string, unknown>;
+  output: Record<string, unknown>;
+  executed: boolean;
+}
+
+export interface BrainRunRecord {
+  id: number;
+  room_id?: string | null;
+  trigger: string;
+  autonomy: string;
+  diagnosis: string;
+  tools: BrainToolCallLog[];
+  created_at: string;
+}
+
+export interface BrainConfigView {
+  enabled: boolean;
+  provider: "anthropic" | "openai_compatible";
+  api_key_configured: boolean;
+  api_key_hint?: string | null;
+  model: string;
+  base_url: string;
+  playbook_md: string;
+  wake_on_alerts: boolean;
+  wake_debounce_min: number;
+}
+
+export interface BrainConfigUpdate {
+  enabled: boolean;
+  provider: "anthropic" | "openai_compatible";
+  model: string;
+  base_url: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  playbook_md: string;
+  wake_on_alerts: boolean;
+  wake_debounce_min: number;
+}
+
+export interface BrainStateResponse {
+  config: BrainConfigView;
+  runs: BrainRunRecord[];
+  default_playbook_md: string;
+}
+
+export interface DoseExecutionReport {
+  pump_id: string;
+  pump_name: string;
+  ml_dosed: number;
+  ph_before?: number | null;
+  ph_after?: number | null;
+  ec_before?: number | null;
+  ec_after?: number | null;
+  watts_confirmed?: number | null;
+  shadow: boolean;
+  summary: string;
+}
+
 export interface RoomLiveView {
   config: RoomConfig;
   effective_shadow: boolean;
   hard_stop?: HardStop | null;
-  active_remedy?: string | null;
   active_chemistry?: ActiveChemistryJob | null;
-  ph_doser_locked?: string | null;
-  learned_ml_per_01_ph?: number | null;
+  latest_brain_run?: BrainRunRecord | null;
   alerts: ActiveAlert[];
   active_shot?: ActiveShotInfo | null;
   feed_ec?: number | null;
@@ -303,6 +342,7 @@ export interface SystemSnapshot {
   global_shadow: boolean;
   ha_mode: string;
   ha_connected: boolean;
+  brain_configured: boolean;
   now_utc: string;
   rooms: RoomLiveView[];
 }

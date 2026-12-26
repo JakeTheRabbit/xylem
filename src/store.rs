@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{RoomConfig, RoomRuntimeState};
+use crate::model::{BrainRunRecord, BrainToolCallLog, RoomConfig, RoomRuntimeState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShotRecord {
@@ -104,7 +104,24 @@ impl Store {
                  vwc REAL,
                  ec REAL
              );
-             CREATE INDEX IF NOT EXISTS idx_samples_room_ts ON samples(room_id, ts);",
+             CREATE INDEX IF NOT EXISTS idx_samples_room_ts ON samples(room_id, ts);
+
+             CREATE TABLE IF NOT EXISTS settings (
+                 key TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS brain_runs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 room_id TEXT,
+                 trigger TEXT NOT NULL,
+                 autonomy TEXT NOT NULL,
+                 diagnosis TEXT NOT NULL,
+                 tools_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_brain_runs_time ON brain_runs(id DESC);",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -320,5 +337,91 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM samples WHERE ts < ?1", params![cutoff])?;
         Ok(())
+    }
+
+    pub fn get_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT value_json FROM settings WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            let s: String = row.get(0)?;
+            let parsed = serde_json::from_str(&s)?;
+            return Ok(Some(parsed));
+        }
+        Ok(None)
+    }
+
+    pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let s = serde_json::to_string(value)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+            params![key, s, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_brain_run(
+        &self,
+        room_id: Option<&str>,
+        trigger: &str,
+        autonomy: &str,
+        diagnosis: &str,
+        tools: &[BrainToolCallLog],
+    ) -> Result<BrainRunRecord> {
+        let tools_json = serde_json::to_string(tools)?;
+        let created_at = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO brain_runs (room_id, trigger, autonomy, diagnosis, tools_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                room_id, trigger, autonomy, diagnosis, tools_json, created_at
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        // Keep only the latest 100 runs so SQLite stays tiny
+        let _ = conn.execute(
+            "DELETE FROM brain_runs WHERE id NOT IN (SELECT id FROM brain_runs ORDER BY id DESC LIMIT 100)",
+            [],
+        );
+        Ok(BrainRunRecord {
+            id,
+            room_id: room_id.map(str::to_string),
+            trigger: trigger.to_string(),
+            autonomy: autonomy.to_string(),
+            diagnosis: diagnosis.to_string(),
+            tools: tools.to_vec(),
+            created_at,
+        })
+    }
+
+    pub fn recent_brain_runs(&self, limit: usize) -> Result<Vec<BrainRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, trigger, autonomy, diagnosis, tools_json, created_at
+             FROM brain_runs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 100) as i64], |r| {
+            let tools_json: String = r.get(5)?;
+            let tools: Vec<BrainToolCallLog> =
+                serde_json::from_str(&tools_json).unwrap_or_default();
+            Ok(BrainRunRecord {
+                id: r.get(0)?,
+                room_id: r.get(1)?,
+                trigger: r.get(2)?,
+                autonomy: r.get(3)?,
+                diagnosis: r.get(4)?,
+                tools,
+                created_at: r.get(6)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 }

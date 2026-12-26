@@ -1,4 +1,15 @@
-import type { CurvePreview, EntityPickerItem, RoomConfig, SystemSnapshot } from "./types";
+import type {
+  AutonomyMode,
+  BrainConfigUpdate,
+  BrainConfigView,
+  BrainRunRecord,
+  BrainStateResponse,
+  CurvePreview,
+  DoseExecutionReport,
+  EntityPickerItem,
+  RoomConfig,
+  SystemSnapshot,
+} from "./types";
 
 function apiUrl(subpath: string): string {
   const clean = subpath.replace(/^\/+/, "");
@@ -42,6 +53,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ enabled }),
     }),
+  setAutonomy: (id: string, mode: AutonomyMode) =>
+    req<{ ok: boolean; mode: AutonomyMode }>(`api/rooms/${encodeURIComponent(id)}/autonomy`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
   setStage: (id: string, stage: string) =>
     req<{ ok: boolean }>(`api/rooms/${encodeURIComponent(id)}/stage`, {
       method: "POST",
@@ -56,18 +72,29 @@ export const api = {
     req<{ ok: boolean }>(`api/rooms/${encodeURIComponent(id)}/stop`, { method: "POST" }),
   clearFault: (id: string) =>
     req<{ ok: boolean }>(`api/rooms/${encodeURIComponent(id)}/clear-fault`, { method: "POST" }),
-  manualDose: (id: string, pump_id: string, ml: number) =>
-    req<{ ok: boolean; ml: number }>(`api/rooms/${encodeURIComponent(id)}/dose`, {
-      method: "POST",
-      body: JSON.stringify({ pump_id, ml }),
-    }),
-  triggerAutoTrim: (id: string) =>
-    req<{ ok: boolean; action: string; message?: string }>(
-      `api/rooms/${encodeURIComponent(id)}/auto-trim`,
-      { method: "POST" }
+  manualDose: (id: string, pump_id: string, ml: number, with_recirc = true) =>
+    req<{ ok: boolean; report: DoseExecutionReport }>(
+      `api/rooms/${encodeURIComponent(id)}/dose`,
+      {
+        method: "POST",
+        body: JSON.stringify({ pump_id, ml, with_recirc }),
+      }
     ),
-  unlockPh: (id: string) =>
-    req<{ ok: boolean }>(`api/rooms/${encodeURIComponent(id)}/unlock-ph`, { method: "POST" }),
+  getBrain: () => req<BrainStateResponse>("api/brain"),
+  saveBrainConfig: (update: BrainConfigUpdate) =>
+    req<{ ok: boolean; config: BrainConfigView }>("api/brain/config", {
+      method: "PUT",
+      body: JSON.stringify(update),
+    }),
+  brainChat: (room_id: string | null, message: string) =>
+    req<BrainRunRecord>("api/brain/chat", {
+      method: "POST",
+      body: JSON.stringify({ room_id, message }),
+    }),
+  wakeBrain: (roomId: string) =>
+    req<BrainRunRecord>(`api/brain/wake/${encodeURIComponent(roomId)}`, {
+      method: "POST",
+    }),
   autoImportHa: () =>
     req<{ ok: boolean; imported: string[] }>("api/ha/auto-import", { method: "POST" }),
   ackEvent: (eventId: number) =>
