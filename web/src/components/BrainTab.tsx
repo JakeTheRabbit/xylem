@@ -80,6 +80,7 @@ export function BrainTab({ rooms, selectedRoomId, onRefreshState }: Props) {
   const [wakeOnAlerts, setWakeOnAlerts] = useState(true);
   const [wakeDebounce, setWakeDebounce] = useState(15);
   const [playbookMd, setPlaybookMd] = useState("");
+  const [siteNotes, setSiteNotes] = useState("");
 
   async function loadBrain() {
     try {
@@ -92,6 +93,7 @@ export function BrainTab({ rooms, selectedRoomId, onRefreshState }: Props) {
       setWakeOnAlerts(data.config.wake_on_alerts);
       setWakeDebounce(data.config.wake_debounce_min);
       setPlaybookMd(data.config.playbook_md);
+      setSiteNotes(data.config.site_notes_md);
       if (data.runs.length > 0) {
         setExpandedRun((prev) => ({ [data.runs[0].id]: true, ...prev }));
       }
@@ -122,6 +124,7 @@ export function BrainTab({ rooms, selectedRoomId, onRefreshState }: Props) {
         api_key: apiKeyDraft.trim() || undefined,
         clear_api_key: clearKey,
         playbook_md: playbookMd,
+        site_notes_md: siteNotes,
         wake_on_alerts: wakeOnAlerts,
         wake_debounce_min: wakeDebounce,
       };
@@ -129,7 +132,7 @@ export function BrainTab({ rooms, selectedRoomId, onRefreshState }: Props) {
       setApiKeyDraft("");
       setClearKey(false);
       setBrain((prev) => (prev ? { ...prev, config: res.config } : prev));
-      setMsg({ kind: "ok", text: "Brain configuration & Grower Playbook saved." });
+      setMsg({ kind: "ok", text: "Brain settings, notes and playbook saved." });
       await onRefreshState();
     } catch (e) {
       setMsg({ kind: "err", text: e instanceof Error ? e.message : "Save failed" });
@@ -524,13 +527,33 @@ export function BrainTab({ rooms, selectedRoomId, onRefreshState }: Props) {
           </div>
 
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-2.5">
+            <div>
+              <label
+                htmlFor="site-notes"
+                className="text-xs font-semibold uppercase tracking-wide text-zinc-300"
+              >
+                Site notes
+              </label>
+              <p className="text-[11px] text-zinc-500">
+                What is true only here: odd probes, tank quirks, crop week. Updates never change
+                these.
+              </p>
+            </div>
+            <textarea
+              id="site-notes"
+              value={siteNotes}
+              onChange={(e) => setSiteNotes(e.target.value)}
+              rows={6}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-200 focus:border-cyan-500 focus:outline-none"
+            />
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-300">
-                  1-Page Grower Playbook
+                  Grower Playbook
                 </h3>
                 <p className="text-[11px] text-zinc-500">
-                  Athena Pro Line + legacy doctrine + empty-jug forensics.
+                  How the Brain thinks. Leave it unedited and it improves with each update.
                 </p>
               </div>
               <button
@@ -539,7 +562,7 @@ export function BrainTab({ rooms, selectedRoomId, onRefreshState }: Props) {
                     setPlaybookMd(brain.default_playbook_md);
                     setMsg({
                       kind: "ok",
-                      text: "Loaded default Athena Playbook — click Save to persist.",
+                      text: "Default playbook loaded. Save to keep it.",
                     });
                   }
                 }}

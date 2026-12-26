@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -40,8 +40,17 @@ pub struct ActiveAlert {
 pub struct SafetyMonitor {
     hold_since: HashMap<String, DateTime<Utc>>,
     sump_on_since: HashMap<String, DateTime<Utc>>,
+    /// Rooms whose pump is switched on but draws nothing, and since when.
+    pump_dry_since: HashMap<String, DateTime<Utc>>,
+    /// Rooms where that lasted long enough to be real. Stays until the pump is seen working.
+    pump_dead: HashSet<String>,
     last_notified: HashMap<String, DateTime<Utc>>,
 }
+
+/// A running irrigation pump draws hundreds of watts. Under this it is not pumping.
+const PUMP_RUNNING_MIN_W: f64 = 10.0;
+/// Power sensors lag the switch by a few seconds.
+const PUMP_NO_POWER_SEC: i64 = 30;
 
 impl SafetyMonitor {
     /// Checks the ONLY 3 conditions allowed to stop watering.
@@ -251,6 +260,43 @@ impl SafetyMonitor {
                     ),
                 });
             }
+        }
+
+        // Pump switched on but drawing nothing: valves open, every shot looks fine, no water moves.
+        // Watched in shadow too, because whatever is really watering uses the same pump.
+        let pump_on = ha_states
+            .get(&room.hardware.pump)
+            .is_some_and(|s| s.state.eq_ignore_ascii_case("on"));
+        let watts = room
+            .hardware
+            .pump_power_sensor
+            .as_ref()
+            .and_then(|eid| ha_states.get(eid))
+            .and_then(|s| s.as_f64());
+        match watts {
+            Some(w) if pump_on && w < PUMP_RUNNING_MIN_W => {
+                let since = *self.pump_dry_since.entry(room.id.clone()).or_insert(now);
+                if (now - since).num_seconds() >= PUMP_NO_POWER_SEC {
+                    self.pump_dead.insert(room.id.clone());
+                }
+            }
+            Some(_) if pump_on => {
+                self.pump_dry_since.remove(&room.id);
+                self.pump_dead.remove(&room.id);
+            }
+            _ => {
+                self.pump_dry_since.remove(&room.id);
+            }
+        }
+        if self.pump_dead.contains(&room.id) {
+            out.push(ActiveAlert {
+                key: format!("{}:pump_no_power", room.id),
+                code: "PUMP_NO_POWER",
+                message: format!(
+                    "{}: Pump ({}) was switched on but drew no power. No water is reaching the plants. Check its plug and breaker.",
+                    room.name, room.hardware.pump
+                ),
+            });
         }
 
         // Sump pump stuck ON watcher (> threshold_w continuously for >= stuck_min)
@@ -483,5 +529,38 @@ mod tests {
             Some(HardStop::HardwareFault { latched: true, .. })
         ));
         assert!(rt.latched_fault.is_some());
+    }
+
+    #[test]
+    fn pump_on_without_power_alerts_until_the_pump_is_seen_working() {
+        let mut room = base_room();
+        room.hardware.pump_power_sensor = Some("sensor.pump_w".into());
+        let mut mon = SafetyMonitor::default();
+        let start = Utc::now();
+        let mut alerted = |sec: i64, pump: &str, watts: &str| {
+            let states = [("switch.veg_main_pump", pump), ("sensor.pump_w", watts)]
+                .map(|(id, state)| {
+                    let st = HaEntityState {
+                        entity_id: id.into(),
+                        state: state.into(),
+                        attributes: serde_json::Value::Null,
+                        last_changed: String::new(),
+                        last_updated: String::new(),
+                    };
+                    (id.to_string(), st)
+                })
+                .into();
+            mon.evaluate_alerts(&room, &states, start + Duration::seconds(sec))
+                .iter()
+                .any(|a| a.code == "PUMP_NO_POWER")
+        };
+        assert!(!alerted(0, "on", "0"), "the sensor lags the switch");
+        assert!(!alerted(5, "on", "558"));
+        assert!(!alerted(200, "off", "0"), "off with no power is normal");
+        assert!(!alerted(300, "on", "0"));
+        assert!(alerted(331, "on", "0"));
+        assert!(alerted(500, "off", "0"), "still broken between shots");
+        assert!(alerted(600, "on", "unavailable"));
+        assert!(!alerted(700, "on", "558"), "seen working");
     }
 }
