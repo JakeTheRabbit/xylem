@@ -1,6 +1,14 @@
 export type StagePreset = "veg" | "stretch" | "bulk" | "finish" | "custom";
 export type SensorDeadMode = "timed_p1" | "timed_p1_and_p2" | "hold_alert";
 export type Phase = "p1_ramp" | "p2_maintain" | "p3_dryback";
+export type PumpRole =
+  | "balance_ph_up"
+  | "ph_down"
+  | "core"
+  | "bloom"
+  | "grow"
+  | "fade"
+  | "cleanse";
 
 export interface AthenaStrategy {
   stage: StagePreset;
@@ -85,6 +93,43 @@ export interface SelfHealConfig {
   backup_pump?: string | null;
 }
 
+export interface PeriPumpConfig {
+  id: string;
+  name: string;
+  role: PumpRole;
+  volume_entity?: string | null;
+  start_entity: string;
+  power_entity?: string | null;
+  flow_ml_min: number;
+  batch_ml: number;
+  stock_capacity_ml: number;
+  stock_remaining_ml: number;
+}
+
+export interface TankChemistryConfig {
+  autopilot_enabled: boolean;
+  tank_size_l: number;
+  mix_pump?: string | null;
+  mix_valve?: string | null;
+  mix_power_sensor?: string | null;
+  mix_min_watts: number;
+  mix_minutes: number;
+  auto_ph_enabled: boolean;
+  target_ph_min: number;
+  target_ph_max: number;
+  ml_per_01_ph: number;
+  max_ph_dose_ml: number;
+  max_tries_per_episode: number;
+  auto_ec_enabled: boolean;
+  target_ec_min: number;
+  target_ec_max: number;
+  ml_per_01_ec_total: number;
+  fill_valve?: string | null;
+  full_sensor?: string | null;
+  full_state: string;
+  pumps: PeriPumpConfig[];
+}
+
 export interface RoomConfig {
   id: string;
   name: string;
@@ -99,6 +144,7 @@ export interface RoomConfig {
   hard_stops: HardStopsConfig;
   alerts: AlertsOnlyConfig;
   self_heal: SelfHealConfig;
+  chemistry: TankChemistryConfig;
 }
 
 export type HardStop =
@@ -123,6 +169,16 @@ export interface ActiveShotInfo {
   elapsed_s: number;
   target_ml: number;
   shadow: boolean;
+}
+
+export interface ActiveChemistryJob {
+  room_id: string;
+  kind: string;
+  summary: string;
+  step: string;
+  started_at: string;
+  elapsed_s: number;
+  total_est_s: number;
 }
 
 export interface ZoneEvaluation {
@@ -156,7 +212,10 @@ export interface ZoneLiveView {
   ec_sensor?: string | null;
   vwc?: number | null;
   ec?: number | null;
-  sensor_status: { kind: "unmapped" } | { kind: "live"; detail: number } | { kind: "offline"; detail: string };
+  sensor_status:
+    | { kind: "unmapped" }
+    | { kind: "live"; detail: number }
+    | { kind: "offline"; detail: string };
   peer_healed_note?: string | null;
   isolated_fault?: string | null;
   eval?: ZoneEvaluation | null;
@@ -223,6 +282,9 @@ export interface RoomLiveView {
   effective_shadow: boolean;
   hard_stop?: HardStop | null;
   active_remedy?: string | null;
+  active_chemistry?: ActiveChemistryJob | null;
+  ph_doser_locked?: string | null;
+  learned_ml_per_01_ph?: number | null;
   alerts: ActiveAlert[];
   active_shot?: ActiveShotInfo | null;
   feed_ec?: number | null;
@@ -253,14 +315,17 @@ export interface EntityPickerItem {
   unit?: string | null;
 }
 
-export const STAGE_PRESETS: Record<Exclude<StagePreset, "custom">, {
-  title: string;
-  subtitle: string;
-  steering: "Vegetative" | "Generative";
-  targetDb: string;
-  runoff: string;
-  strategy: AthenaStrategy;
-}> = {
+export const STAGE_PRESETS: Record<
+  Exclude<StagePreset, "custom">,
+  {
+    title: string;
+    subtitle: string;
+    steering: "Vegetative" | "Generative";
+    targetDb: string;
+    runoff: string;
+    strategy: AthenaStrategy;
+  }
+> = {
   veg: {
     title: "1. Vegetative",
     subtitle: "Small drybacks · frequent shots · rapid root & canopy growth",

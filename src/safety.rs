@@ -362,6 +362,7 @@ mod tests {
                 notify_service: None,
             },
             self_heal: Default::default(),
+            chemistry: Default::default(),
         }
     }
 

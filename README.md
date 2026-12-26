@@ -4,6 +4,13 @@
 
 Built from a clean slate around plant hydraulics and textbook substrate crop steering — zero Home Assistant helper entities, one single Rust binary, one SQLite database, and a 3-screen mobile-first dashboard.
 
+## Screenshots
+
+![Live Room Command Deck](docs/screenshots/01-live-room.png)
+![Closed-Loop Tank & Chemistry Autopilot](docs/screenshots/02-tank-chemistry.png)
+![Athena P1/P2/P3 Curve Studio](docs/screenshots/03-irrigation-curve.png)
+![90-Second Setup & Autonomous Self-Heal](docs/screenshots/04-setup-self-heal.png)
+
 ## Why Xylem Exists
 
 Irrigation controllers fail when dozens of well-intentioned "if-this-then-that" rules silently block watering, or when configuration is scattered across hundreds of helper entities, YAML files, and state stores.

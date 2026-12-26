@@ -16,6 +16,9 @@ use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
 use crate::actuator::{ActiveShotInfo, Actuator};
+use crate::chemistry::{
+    ActiveChemistryJob, ChemistryDecision, ChemistryEngine, auto_discover_rooms_from_ha,
+};
 use crate::engine::{self, SensorReading, ZoneEvaluation};
 use crate::ha::{EntityPickerItem, HaBackend, HaEntityState};
 use crate::healer::{HealAction, HealCommand, SelfHealer, resolve_probe, resolve_zone_vwc_healed};
@@ -44,6 +47,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub ha: Arc<dyn HaBackend>,
     pub actuator: Arc<Actuator>,
+    pub chemistry: Arc<ChemistryEngine>,
     pub safety: Mutex<SafetyMonitor>,
     pub healer: Mutex<SelfHealer>,
     pub rooms: RwLock<BTreeMap<String, ManagedRoom>>,
@@ -77,6 +81,9 @@ pub struct RoomLiveView {
     pub effective_shadow: bool,
     pub hard_stop: Option<HardStop>,
     pub active_remedy: Option<String>,
+    pub active_chemistry: Option<ActiveChemistryJob>,
+    pub ph_doser_locked: Option<String>,
+    pub learned_ml_per_01_ph: Option<f64>,
     pub alerts: Vec<ActiveAlert>,
     pub active_shot: Option<ActiveShotInfo>,
     pub feed_ec: Option<f64>,
@@ -160,11 +167,15 @@ impl AppState {
                 });
             }
 
+            let active_chemistry = self.chemistry.active_job(id).await;
             rooms_out.push(RoomLiveView {
                 config: cfg.clone(),
                 effective_shadow: self.global_shadow || cfg.shadow,
                 hard_stop: mr.last_hard_stop.clone(),
                 active_remedy: mr.last_remedy.clone(),
+                active_chemistry,
+                ph_doser_locked: mr.runtime.ph_doser_locked.clone(),
+                learned_ml_per_01_ph: mr.runtime.learned_ml_per_01_ph,
                 alerts: mr.last_alerts.clone(),
                 active_shot,
                 feed_ec: resolved_ec.map(|(v, _)| v),
@@ -213,7 +224,15 @@ impl AppState {
 
         let now = Utc::now();
         let ha_states = self.ha_states.read().await.clone();
+        type PendingChem = (
+            RoomConfig,
+            ChemistryDecision,
+            Option<String>,
+            Option<String>,
+            bool,
+        );
         let mut to_spawn = Vec::new();
+        let mut chem_to_spawn: Vec<PendingChem> = Vec::new();
         let mut outbound_pushes: Vec<(String, String, String)> = Vec::new();
         let mut heal_commands: Vec<(String, bool, HealAction)> = Vec::new();
 
@@ -293,6 +312,56 @@ impl AppState {
 
                 let clock = engine::now_photoperiod(&mr.config);
                 let room_busy = self.actuator.is_room_busy(room_id).await;
+                let mut chem_busy = self.chemistry.is_busy(room_id).await;
+
+                // Evaluate Closed-Loop Tank Chemistry Autopilot (Low pH -> Balance, High pH -> pH Down, Low/High EC)
+                let tank_pct = mr
+                    .config
+                    .alerts
+                    .tank_level_sensor
+                    .as_deref()
+                    .and_then(|eid| ha_states.get(eid))
+                    .and_then(|s| s.as_f64());
+                if hard_stop.is_none()
+                    && heal_status.hold_shots_briefly.is_none()
+                    && !room_busy
+                    && !chem_busy
+                    && let Some(dec) = self
+                        .chemistry
+                        .evaluate_tank_need(
+                            &mr.config,
+                            &mr.runtime,
+                            heal_status.resolved_feed_ph.map(|(v, _)| v),
+                            heal_status.resolved_feed_ec.map(|(v, _)| v),
+                            tank_pct,
+                            now,
+                            45, // steady for 45s before firing automatic closed-loop trim
+                        )
+                        .await
+                {
+                    chem_busy = true;
+                    let ph_ent = if heal_status
+                        .resolved_feed_ph
+                        .map(|(_, b)| b)
+                        .unwrap_or(false)
+                    {
+                        mr.config.self_heal.backup_feed_ph.clone()
+                    } else {
+                        mr.config.alerts.feed_ec.as_ref(); // keep borrow clean
+                        mr.config.alerts.feed_ph.as_ref().map(|b| b.entity.clone())
+                    };
+                    let ec_ent = if heal_status
+                        .resolved_feed_ec
+                        .map(|(_, b)| b)
+                        .unwrap_or(false)
+                    {
+                        mr.config.self_heal.backup_feed_ec.clone()
+                    } else {
+                        mr.config.alerts.feed_ec.as_ref().map(|b| b.entity.clone())
+                    };
+                    chem_to_spawn.push((mr.config.clone(), dec, ph_ent, ec_ent, effective_shadow));
+                }
+
                 let mut queued_for_room = false;
 
                 for z in &mr.config.hardware.zones {
@@ -326,6 +395,11 @@ impl AppState {
 
                     if let Some(stop) = &hard_stop {
                         ev.status_line = stop.summary();
+                        ev.fire = None;
+                    } else if chem_busy {
+                        ev.status_line =
+                            "Waiting briefly: Tank Chemistry Autopilot dosing & recirculating"
+                                .into();
                         ev.fire = None;
                     } else if let Some(remedy_wait) = &heal_status.hold_shots_briefly {
                         ev.status_line = remedy_wait.clone();
@@ -377,6 +451,16 @@ impl AppState {
             if let Err(e) = self.ha.send_notification(&svc, &title, &msg).await {
                 warn!("Push notification via {svc} failed: {e}");
             }
+        }
+
+        // Spawn autonomous closed-loop chemistry tasks (pH Balance / pH Down / Core+Bloom EC boost / RO dilution)
+        for (room_cfg, decision, ph_ent, ec_ent, shadow) in chem_to_spawn {
+            let state_clone = Arc::clone(self);
+            tokio::spawn(async move {
+                state_clone
+                    .run_chemistry_task(room_cfg, decision, ph_ent, ec_ent, shadow)
+                    .await;
+            });
         }
 
         // Spawn due shots (one per room per tick; shared-pump rooms serialize automatically inside Actuator)
@@ -520,6 +604,76 @@ impl AppState {
 
         self.broadcast_state().await;
     }
+
+    pub async fn run_chemistry_task(
+        self: Arc<Self>,
+        room_cfg: RoomConfig,
+        decision: ChemistryDecision,
+        ph_ent: Option<String>,
+        ec_ent: Option<String>,
+        shadow: bool,
+    ) {
+        let room_id = room_cfg.id.clone();
+        let outcome = self
+            .chemistry
+            .execute_decision(
+                self.ha.as_ref(),
+                &self.actuator,
+                &room_cfg,
+                decision,
+                ph_ent.as_deref(),
+                ec_ent.as_deref(),
+                shadow,
+                None,
+            )
+            .await;
+
+        let severity = if outcome.success { "heal" } else { "warning" };
+        let _ = self
+            .store
+            .record_event(&room_id, severity, outcome.code, &outcome.summary);
+
+        let mut push_msg = None;
+        {
+            let mut rooms = self.rooms.write().await;
+            if let Some(mr) = rooms.get_mut(&room_id) {
+                for (pid, ml_used) in &outcome.dosed_pumps {
+                    if let Some(p) = mr.config.chemistry.pumps.iter_mut().find(|p| &p.id == pid) {
+                        p.stock_remaining_ml = (p.stock_remaining_ml - ml_used).max(0.0);
+                    }
+                }
+                if let Some(learned) = outcome.updated_ml_per_01_ph {
+                    mr.runtime.learned_ml_per_01_ph = Some(learned);
+                }
+                if let Some(lock_reason) = outcome.lock_ph_doser {
+                    mr.runtime.ph_doser_locked = Some(lock_reason);
+                }
+                if outcome.reset_ph_episode {
+                    mr.runtime.ph_tries_this_episode = 0;
+                } else if outcome.code.starts_with("PH_") {
+                    mr.runtime.ph_tries_this_episode += 1;
+                }
+                if outcome.reset_ec_episode {
+                    mr.runtime.ec_tries_this_episode = 0;
+                } else if outcome.code.starts_with("EC_") {
+                    mr.runtime.ec_tries_this_episode += 1;
+                }
+                let _ = self.store.save_room(&mr.config, &mr.runtime);
+                if !shadow && let Some(svc) = &mr.config.alerts.notify_service {
+                    push_msg = Some((
+                        svc.clone(),
+                        format!("Xylem Chemistry: {}", mr.config.name),
+                        outcome.summary.clone(),
+                    ));
+                }
+            }
+        }
+
+        if let Some((svc, title, msg)) = push_msg {
+            let _ = self.ha.send_notification(&svc, &title, &msg).await;
+        }
+        self.broadcast_state().await;
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -534,9 +688,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/rooms/{id}/shot", post(api_manual_shot))
         .route("/api/rooms/{id}/stop", post(api_stop_room))
         .route("/api/rooms/{id}/clear-fault", post(api_clear_fault))
+        .route("/api/rooms/{id}/dose", post(api_manual_dose))
+        .route("/api/rooms/{id}/auto-trim", post(api_trigger_trim_now))
+        .route("/api/rooms/{id}/unlock-ph", post(api_unlock_ph))
         .route("/api/rooms/{id}/history", get(api_room_history))
         .route("/api/events/{id}/ack", post(api_ack_event))
         .route("/api/ha/entities", get(api_ha_entities))
+        .route("/api/ha/auto-import", post(api_ha_auto_import))
         .fallback(static_handler)
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -792,6 +950,9 @@ async fn api_clear_fault(
             ));
         };
         mr.runtime.latched_fault = None;
+        mr.runtime.ph_doser_locked = None;
+        mr.runtime.ph_tries_this_episode = 0;
+        mr.runtime.ec_tries_this_episode = 0;
         mr.runtime.isolated_zones.clear();
         st.healer.lock().await.reset_room(&id);
         let _ = st.store.save_runtime(&id, &mr.runtime);
@@ -810,6 +971,232 @@ async fn api_ack_event(State(st): State<Arc<AppState>>, Path(event_id): Path<i64
     let _ = st.store.ack_event(event_id);
     st.broadcast_state().await;
     Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ManualDoseReq {
+    pump_id: String,
+    ml: f64,
+}
+
+async fn api_manual_dose(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ManualDoseReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ml = req.ml.clamp(0.5, 2500.0);
+    let (pump, shadow, room_name) = {
+        let rooms = st.rooms.read().await;
+        let Some(mr) = rooms.get(&id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Room not found" })),
+            ));
+        };
+        let Some(p) = mr
+            .config
+            .chemistry
+            .pumps
+            .iter()
+            .find(|p| p.id == req.pump_id)
+            .cloned()
+        else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Peristaltic pump not found" })),
+            ));
+        };
+        (
+            p,
+            st.global_shadow || mr.config.shadow,
+            mr.config.name.clone(),
+        )
+    };
+
+    if !shadow
+        && let Err(e) = ChemistryEngine::dose_peri_pump(
+            st.ha.as_ref(),
+            &pump,
+            ml,
+            std::time::Duration::from_millis(300),
+        )
+        .await
+    {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        ));
+    }
+
+    {
+        let mut rooms = st.rooms.write().await;
+        if let Some(mr) = rooms.get_mut(&id) {
+            if let Some(p) = mr
+                .config
+                .chemistry
+                .pumps
+                .iter_mut()
+                .find(|p| p.id == pump.id)
+            {
+                p.stock_remaining_ml = (p.stock_remaining_ml - ml).max(0.0);
+            }
+            let _ = st.store.save_room(&mr.config, &mr.runtime);
+        }
+    }
+
+    let _ = st.store.record_event(
+        &id,
+        "heal",
+        "MANUAL_DOSE",
+        &format!(
+            "{}Dosed {ml:.1} mL of {} in {room_name}",
+            if shadow { "[Shadow] " } else { "" },
+            pump.name
+        ),
+    );
+    st.broadcast_state().await;
+    Ok(Json(json!({ "ok": true, "ml": ml })))
+}
+
+async fn api_trigger_trim_now(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if st.chemistry.is_busy(&id).await {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Chemistry job already running" })),
+        ));
+    }
+    let ha_states = st.ha_states.read().await.clone();
+    let (room_cfg, decision, ph_ent, ec_ent, shadow) = {
+        let rooms = st.rooms.read().await;
+        let Some(mr) = rooms.get(&id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Room not found" })),
+            ));
+        };
+        let ph = resolve_probe(
+            mr.config.alerts.feed_ph.as_ref().map(|b| b.entity.as_str()),
+            mr.config.self_heal.backup_feed_ph.as_deref(),
+            3.0,
+            10.5,
+            &ha_states,
+        )
+        .map(|(v, _)| v);
+        let ec = resolve_probe(
+            mr.config.alerts.feed_ec.as_ref().map(|b| b.entity.as_str()),
+            mr.config.self_heal.backup_feed_ec.as_deref(),
+            0.05,
+            15.0,
+            &ha_states,
+        )
+        .map(|(v, _)| v);
+        let tank_pct = mr
+            .config
+            .alerts
+            .tank_level_sensor
+            .as_deref()
+            .and_then(|eid| ha_states.get(eid))
+            .and_then(|s| s.as_f64());
+
+        let Some(dec) = st
+            .chemistry
+            .evaluate_tank_need(&mr.config, &mr.runtime, ph, ec, tank_pct, Utc::now(), 0)
+            .await
+        else {
+            return Ok(Json(json!({
+                "ok": true,
+                "action": "none",
+                "message": "Tank pH and EC are already inside target bands"
+            })));
+        };
+        let ph_e = mr.config.alerts.feed_ph.as_ref().map(|b| b.entity.clone());
+        let ec_e = mr.config.alerts.feed_ec.as_ref().map(|b| b.entity.clone());
+        (
+            mr.config.clone(),
+            dec,
+            ph_e,
+            ec_e,
+            st.global_shadow || mr.config.shadow,
+        )
+    };
+
+    let st_clone = Arc::clone(&st);
+    tokio::spawn(async move {
+        st_clone
+            .run_chemistry_task(room_cfg, decision, ph_ent, ec_ent, shadow)
+            .await;
+    });
+
+    Ok(Json(json!({ "ok": true, "action": "started" })))
+}
+
+async fn api_unlock_ph(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    {
+        let mut rooms = st.rooms.write().await;
+        let Some(mr) = rooms.get_mut(&id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Room not found" })),
+            ));
+        };
+        mr.runtime.ph_doser_locked = None;
+        mr.runtime.ph_tries_this_episode = 0;
+        let _ = st.store.save_runtime(&id, &mr.runtime);
+        let _ = st.store.record_event(
+            &id,
+            "info",
+            "PH_UNLOCKED",
+            "Operator unlocked closed-loop pH Autopilot",
+        );
+    }
+    st.broadcast_state().await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_ha_auto_import(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let states = st.ha_states.read().await.clone();
+    let discovered = auto_discover_rooms_from_ha(&states);
+    let mut imported_ids = Vec::new();
+    {
+        let mut rooms = st.rooms.write().await;
+        for cfg in discovered {
+            let id = cfg.id.clone();
+            let rt = rooms
+                .get(&id)
+                .map(|r| r.runtime.clone())
+                .unwrap_or_default();
+            let _ = st.store.save_room(&cfg, &rt);
+            let _ = st.store.record_event(
+                &id,
+                "heal",
+                "AUTO_DISCOVERED",
+                &format!(
+                    "Auto-imported '{}' hardware, probes & Athena peristaltic pumps from Home Assistant",
+                    cfg.name
+                ),
+            );
+            rooms.insert(
+                id.clone(),
+                ManagedRoom {
+                    config: cfg,
+                    runtime: rt,
+                    last_evals: BTreeMap::new(),
+                    last_hard_stop: None,
+                    last_alerts: Vec::new(),
+                    last_remedy: None,
+                },
+            );
+            imported_ids.push(id);
+        }
+    }
+    st.tick_once(false).await;
+    Json(json!({ "ok": true, "imported": imported_ids }))
 }
 
 #[derive(Deserialize)]
@@ -856,6 +1243,8 @@ async fn api_ha_entities(State(st): State<Arc<AppState>>) -> Json<EntitiesRespon
                     | "binary_sensor"
                     | "button"
                     | "input_button"
+                    | "number"
+                    | "input_number"
                     | "script"
             ) {
                 return None;
@@ -937,6 +1326,7 @@ mod tests {
             store,
             ha,
             actuator: Arc::new(Actuator::new()),
+            chemistry: Arc::new(ChemistryEngine::new()),
             safety: Mutex::new(SafetyMonitor::default()),
             healer: Mutex::new(SelfHealer::default()),
             rooms: RwLock::new(BTreeMap::new()),

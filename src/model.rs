@@ -319,6 +319,177 @@ impl Default for SelfHealConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PumpRole {
+    /// Athena Balance (Potassium Silicate): raises low pH (pH Up) AND goes in FIRST on batch fills.
+    BalancePhUp,
+    /// Acid / pH Down to lower high pH.
+    PhDown,
+    /// Athena Core (Calcium Nitrate + micros) — dosed after Balance premix, separated from Bloom.
+    Core,
+    /// Athena Bloom (flower macro).
+    Bloom,
+    /// Athena Grow (veg macro).
+    Grow,
+    /// Athena Fade (nitrogen-free late-flower finish, replaces Core).
+    Fade,
+    /// Athena Cleanse (hypochlorous acid root/line maintenance).
+    Cleanse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeriPumpConfig {
+    pub id: String,
+    pub name: String,
+    pub role: PumpRole,
+    /// ESPHome dose volume `number.*` entity (optional if using a timed `switch.*`).
+    #[serde(default)]
+    pub volume_entity: Option<String>,
+    /// ESPHome start `button.*` entity, `script/*`, or timed relay `switch.*`.
+    pub start_entity: String,
+    /// Optional power enable/cutoff switch (`switch.*_power`).
+    #[serde(default)]
+    pub power_entity: Option<String>,
+    /// Calibrated flow in mL/min (used for dose wait timing & timed switches).
+    #[serde(default = "default_peri_flow")]
+    pub flow_ml_min: f64,
+    /// Full-tank batch recipe volume in mL.
+    #[serde(default)]
+    pub batch_ml: f64,
+    #[serde(default = "default_stock_cap")]
+    pub stock_capacity_ml: f64,
+    #[serde(default = "default_stock_rem")]
+    pub stock_remaining_ml: f64,
+}
+
+fn default_peri_flow() -> f64 {
+    120.0
+}
+fn default_stock_cap() -> f64 {
+    20_000.0
+}
+fn default_stock_rem() -> f64 {
+    15_000.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TankChemistryConfig {
+    #[serde(default = "default_true")]
+    pub autopilot_enabled: bool,
+    #[serde(default = "default_tank_size_l")]
+    pub tank_size_l: f64,
+    /// Recirculation pump (can be same as irrigation main pump when `mix_valve` routes back to tank!).
+    #[serde(default)]
+    pub mix_pump: Option<String>,
+    /// Tank recirculation return solenoid valve (closed during irrigation, open during mixing/dosing).
+    #[serde(default)]
+    pub mix_valve: Option<String>,
+    /// Power sensor (W) to verify recirculation flow before injecting any chemical (0 = skip watt check).
+    #[serde(default)]
+    pub mix_power_sensor: Option<String>,
+    #[serde(default = "default_mix_min_w")]
+    pub mix_min_watts: f64,
+    #[serde(default = "default_chem_mix_min")]
+    pub mix_minutes: u32,
+
+    /// Closed-loop pH Autopilot: raises low pH with Balance (pH Up) & lowers high pH with pH Down.
+    #[serde(default = "default_true")]
+    pub auto_ph_enabled: bool,
+    #[serde(default = "default_ph_min")]
+    pub target_ph_min: f64,
+    #[serde(default = "default_ph_max")]
+    pub target_ph_max: f64,
+    /// mL needed to shift full tank by 0.1 pH (auto-learns from real tank response!).
+    #[serde(default = "default_ml_per_01_ph")]
+    pub ml_per_01_ph: f64,
+    #[serde(default = "default_max_ph_dose_ml")]
+    pub max_ph_dose_ml: f64,
+    #[serde(default = "default_max_chem_tries")]
+    pub max_tries_per_episode: u32,
+
+    /// Closed-loop EC Autopilot: boosts low EC with Core+Bloom (or Grow/Fade) & dilutes high EC with RO fill valve.
+    #[serde(default = "default_true")]
+    pub auto_ec_enabled: bool,
+    #[serde(default = "default_ec_min")]
+    pub target_ec_min: f64,
+    #[serde(default = "default_ec_max")]
+    pub target_ec_max: f64,
+    #[serde(default = "default_ml_per_01_ec")]
+    pub ml_per_01_ec_total: f64,
+
+    #[serde(default)]
+    pub fill_valve: Option<String>,
+    #[serde(default)]
+    pub full_sensor: Option<String>,
+    #[serde(default = "default_trip_on")]
+    pub full_state: String,
+    #[serde(default)]
+    pub pumps: Vec<PeriPumpConfig>,
+}
+
+fn default_tank_size_l() -> f64 {
+    200.0
+}
+fn default_mix_min_w() -> f64 {
+    80.0
+}
+fn default_chem_mix_min() -> u32 {
+    4
+}
+fn default_ph_min() -> f64 {
+    5.8
+}
+fn default_ph_max() -> f64 {
+    6.2
+}
+fn default_ml_per_01_ph() -> f64 {
+    8.0
+}
+fn default_max_ph_dose_ml() -> f64 {
+    35.0
+}
+fn default_max_chem_tries() -> u32 {
+    3
+}
+fn default_ec_min() -> f64 {
+    2.4
+}
+fn default_ec_max() -> f64 {
+    3.2
+}
+fn default_ml_per_01_ec() -> f64 {
+    40.0
+}
+
+impl Default for TankChemistryConfig {
+    fn default() -> Self {
+        Self {
+            autopilot_enabled: true,
+            tank_size_l: 200.0,
+            mix_pump: None,
+            mix_valve: None,
+            mix_power_sensor: None,
+            mix_min_watts: 80.0,
+            mix_minutes: 4,
+            auto_ph_enabled: true,
+            target_ph_min: 5.8,
+            target_ph_max: 6.2,
+            ml_per_01_ph: 8.0,
+            max_ph_dose_ml: 35.0,
+            max_tries_per_episode: 3,
+            auto_ec_enabled: true,
+            target_ec_min: 2.4,
+            target_ec_max: 3.2,
+            ml_per_01_ec_total: 40.0,
+            fill_valve: None,
+            full_sensor: None,
+            full_state: "on".into(),
+            pumps: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomConfig {
     pub id: String,
@@ -343,6 +514,8 @@ pub struct RoomConfig {
     pub alerts: AlertsOnlyConfig,
     #[serde(default)]
     pub self_heal: SelfHealConfig,
+    #[serde(default)]
+    pub chemistry: TankChemistryConfig,
 }
 
 impl RoomConfig {
@@ -468,6 +641,16 @@ pub struct RoomRuntimeState {
     /// Per-zone isolated faults (e.g. one row's valve failed to open) so healthy rows keep watering!
     #[serde(default)]
     pub isolated_zones: std::collections::BTreeMap<u32, String>,
+    /// Learned tank sensitivity (mL per 0.1 pH) adapted from actual closed-loop pH trims.
+    #[serde(default)]
+    pub learned_ml_per_01_ph: Option<f64>,
+    /// Locked if a pH dose produced < 0.04 pH movement or overshot (prevents dumping bottle on dead probe/empty jug).
+    #[serde(default)]
+    pub ph_doser_locked: Option<String>,
+    #[serde(default)]
+    pub ph_tries_this_episode: u32,
+    #[serde(default)]
+    pub ec_tries_this_episode: u32,
     pub zones: std::collections::BTreeMap<u32, ZoneRuntimeState>,
 }
 

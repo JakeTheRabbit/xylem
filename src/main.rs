@@ -1,4 +1,5 @@
 mod actuator;
+mod chemistry;
 mod engine;
 mod ha;
 mod healer;
@@ -19,12 +20,13 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::{info, warn};
 
 use crate::actuator::Actuator;
+use crate::chemistry::ChemistryEngine;
 use crate::ha::{DemoHaClient, HaBackend, LiveHaClient};
 use crate::healer::SelfHealer;
 use crate::model::{
     AlertsOnlyConfig, AthenaStrategy, BandAlertConfig, FloatSwitchConfig, HardStopsConfig,
-    HardwareConfig, RoomConfig, RoomRuntimeState, SelfHealConfig, StagePreset, SumpAlertConfig,
-    ZoneConfig,
+    HardwareConfig, PeriPumpConfig, PumpRole, RoomConfig, RoomRuntimeState, SelfHealConfig,
+    StagePreset, SumpAlertConfig, TankChemistryConfig, ZoneConfig,
 };
 use crate::safety::SafetyMonitor;
 use crate::server::{AppState, ManagedRoom, build_router};
@@ -102,8 +104,68 @@ async fn main() -> Result<()> {
     let mut loaded = store.load_rooms()?;
     if loaded.is_empty() && is_demo {
         let demo_room = seed_demo_room();
-        let demo_rt = RoomRuntimeState::default();
+        let mut demo_rt = RoomRuntimeState {
+            learned_ml_per_01_ph: Some(7.4),
+            ..Default::default()
+        };
+        for zid in [1_u32, 2, 3] {
+            demo_rt.zones.insert(
+                zid,
+                crate::model::ZoneRuntimeState {
+                    grow_day_key: 0,
+                    p1_shots_today: 4,
+                    p2_shots_today: 1,
+                    rescue_shots_today: 0,
+                    delivered_ml_today: 1162.0,
+                    p1_completed: false,
+                    plateau_streaks: 0,
+                    vwc_at_last_p1: Some(54.2),
+                    peak_vwc_today: Some(58.6),
+                    prev_day_peak_vwc: Some(60.4),
+                    morning_trough_vwc: Some(46.8),
+                    overnight_dryback_pct: Some(22.5),
+                    last_shot_at: Some(chrono::Utc::now() - chrono::Duration::minutes(12)),
+                    last_rescue_at: None,
+                },
+            );
+        }
         store.save_room(&demo_room, &demo_rt)?;
+        let _ = store.record_event(
+            "f2",
+            "heal",
+            "PH_UP_CORRECTED",
+            "Low pH corrected into band (5.42 → 5.98) via 22.0 mL Athena Balance (pH Up) + 4m recirc mix",
+        );
+        let _ = store.record_event(
+            "f2",
+            "heal",
+            "PROBE_VERIFIED",
+            "Cross-checked inline pH 5.98 against Guardian backup 5.97 (245W recirc confirmed)",
+        );
+        let now = chrono::Utc::now();
+        for (i, (zid, zname, reason, v_b, v_a)) in [
+            (1_u32, "Row 1", "P1 ramp shot 3/7", 49.8, 54.2),
+            (2_u32, "Row 2", "P1 ramp shot 3/7", 48.1, 51.8),
+            (3_u32, "Row 3", "P1 ramp shot 3/7", 46.2, 49.6),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = store.record_shot(
+                "f2",
+                zid,
+                zname,
+                "P1 Ramp",
+                reason,
+                now - chrono::Duration::minutes((25 - i * 6) as i64),
+                374.0,
+                374.0,
+                249.0,
+                Some(v_b),
+                Some(v_a),
+                "ok",
+            );
+        }
         loaded.push((demo_room, demo_rt));
     }
 
@@ -128,6 +190,7 @@ async fn main() -> Result<()> {
         store,
         ha,
         actuator: Arc::new(Actuator::new()),
+        chemistry: Arc::new(ChemistryEngine::new()),
         safety: Mutex::new(SafetyMonitor::default()),
         healer: Mutex::new(SelfHealer::default()),
         rooms: RwLock::new(rooms_map),
@@ -269,7 +332,95 @@ fn seed_demo_room() -> RoomConfig {
         self_heal: SelfHealConfig {
             enabled: true,
             refill_action: Some("script.f2_auto_refill".into()),
+            auto_clear_zombie_holds: true,
+            zombie_hold_min: 35,
+            peer_row_vwc_inference: true,
+            pump_power_sensor: Some("sensor.f2_pump_power".into()),
             ..Default::default()
+        },
+        chemistry: TankChemistryConfig {
+            autopilot_enabled: true,
+            tank_size_l: 200.0,
+            mix_pump: Some("switch.f2_main_pump".into()),
+            mix_valve: Some("switch.f2_recirc_valve".into()),
+            mix_power_sensor: Some("sensor.f2_pump_power".into()),
+            mix_min_watts: 80.0,
+            mix_minutes: 4,
+            auto_ph_enabled: true,
+            target_ph_min: 5.8,
+            target_ph_max: 6.2,
+            ml_per_01_ph: 8.0,
+            max_ph_dose_ml: 35.0,
+            max_tries_per_episode: 3,
+            auto_ec_enabled: true,
+            target_ec_min: 2.4,
+            target_ec_max: 3.2,
+            ml_per_01_ec_total: 40.0,
+            fill_valve: Some("switch.f2_ro_fill_valve".into()),
+            full_sensor: None,
+            full_state: "on".into(),
+            pumps: vec![
+                PeriPumpConfig {
+                    id: "balance".into(),
+                    name: "Athena Balance (pH Up)".into(),
+                    role: PumpRole::BalancePhUp,
+                    volume_entity: Some("number.f2_peri_balance_ml".into()),
+                    start_entity: "button.f2_peri_balance_start".into(),
+                    power_entity: None,
+                    flow_ml_min: 120.0,
+                    batch_ml: 300.0,
+                    stock_capacity_ml: 50_000.0,
+                    stock_remaining_ml: 38_400.0,
+                },
+                PeriPumpConfig {
+                    id: "ph_down".into(),
+                    name: "pH Down (Acid)".into(),
+                    role: PumpRole::PhDown,
+                    volume_entity: Some("number.f2_peri_ph_down_ml".into()),
+                    start_entity: "button.f2_peri_ph_down_start".into(),
+                    power_entity: None,
+                    flow_ml_min: 90.0,
+                    batch_ml: 0.0,
+                    stock_capacity_ml: 10_000.0,
+                    stock_remaining_ml: 8_200.0,
+                },
+                PeriPumpConfig {
+                    id: "core".into(),
+                    name: "Athena Core".into(),
+                    role: PumpRole::Core,
+                    volume_entity: Some("number.f2_peri_core_ml".into()),
+                    start_entity: "button.f2_peri_core_start".into(),
+                    power_entity: None,
+                    flow_ml_min: 150.0,
+                    batch_ml: 1080.0,
+                    stock_capacity_ml: 50_000.0,
+                    stock_remaining_ml: 29_500.0,
+                },
+                PeriPumpConfig {
+                    id: "bloom".into(),
+                    name: "Athena Bloom".into(),
+                    role: PumpRole::Bloom,
+                    volume_entity: Some("number.f2_peri_bloom_ml".into()),
+                    start_entity: "button.f2_peri_bloom_start".into(),
+                    power_entity: None,
+                    flow_ml_min: 150.0,
+                    batch_ml: 1800.0,
+                    stock_capacity_ml: 50_000.0,
+                    stock_remaining_ml: 33_100.0,
+                },
+                PeriPumpConfig {
+                    id: "cleanse".into(),
+                    name: "Athena Cleanse".into(),
+                    role: PumpRole::Cleanse,
+                    volume_entity: Some("number.f2_peri_cleanse_ml".into()),
+                    start_entity: "button.f2_peri_cleanse_start".into(),
+                    power_entity: None,
+                    flow_ml_min: 110.0,
+                    batch_ml: 200.0,
+                    stock_capacity_ml: 50_000.0,
+                    stock_remaining_ml: 42_000.0,
+                },
+            ],
         },
     }
 }

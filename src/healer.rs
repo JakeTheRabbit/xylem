@@ -653,6 +653,7 @@ mod tests {
                 pump_power_sensor: None,
                 backup_pump: None,
             },
+            chemistry: Default::default(),
         }
     }
 

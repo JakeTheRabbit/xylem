@@ -81,6 +81,7 @@ pub trait HaBackend: Send + Sync {
     async fn fetch_all_states(&self) -> Result<HashMap<String, HaEntityState>>;
     async fn read_entity(&self, entity_id: &str) -> Result<Option<HaEntityState>>;
     async fn set_switch(&self, entity_id: &str, on: bool) -> Result<()>;
+    async fn set_number(&self, entity_id: &str, value: f64) -> Result<()>;
     async fn trigger_entity(&self, entity_or_service: &str) -> Result<()>;
     async fn send_notification(
         &self,
@@ -201,6 +202,21 @@ impl HaBackend for LiveHaClient {
         };
         self.call_service(svc_domain, svc_name, json!({ "entity_id": entity_id }))
             .await
+    }
+
+    async fn set_number(&self, entity_id: &str, value: f64) -> Result<()> {
+        let domain = entity_id.split('.').next().unwrap_or("number");
+        let svc_domain = if domain == "input_number" {
+            "input_number"
+        } else {
+            "number"
+        };
+        self.call_service(
+            svc_domain,
+            "set_value",
+            json!({ "entity_id": entity_id, "value": (value * 10.0).round() / 10.0 }),
+        )
+        .await
     }
 
     async fn trigger_entity(&self, entity_or_service: &str) -> Result<()> {
@@ -399,6 +415,84 @@ impl DemoHaClient {
             "F2 Auto Tank Refill & Dose",
             None,
         );
+        put(
+            "switch.f2_recirc_valve",
+            "off",
+            "F2 Tank Recirculation Valve",
+            None,
+        );
+        put(
+            "switch.f2_ro_fill_valve",
+            "off",
+            "F2 RO Fill Solenoid",
+            None,
+        );
+        put(
+            "sensor.f2_pump_power",
+            "245.0",
+            "F2 Main Pump Power",
+            Some("W"),
+        );
+        put(
+            "number.f2_peri_balance_ml",
+            "300",
+            "Balance (pH Up) Dose mL",
+            Some("mL"),
+        );
+        put(
+            "button.f2_peri_balance_start",
+            "idle",
+            "Balance (pH Up) Dose Start",
+            None,
+        );
+        put(
+            "number.f2_peri_core_ml",
+            "1080",
+            "Athena Core Dose mL",
+            Some("mL"),
+        );
+        put(
+            "button.f2_peri_core_start",
+            "idle",
+            "Athena Core Start",
+            None,
+        );
+        put(
+            "number.f2_peri_bloom_ml",
+            "1800",
+            "Athena Bloom Dose mL",
+            Some("mL"),
+        );
+        put(
+            "button.f2_peri_bloom_start",
+            "idle",
+            "Athena Bloom Start",
+            None,
+        );
+        put(
+            "number.f2_peri_cleanse_ml",
+            "200",
+            "Athena Cleanse Dose mL",
+            Some("mL"),
+        );
+        put(
+            "button.f2_peri_cleanse_start",
+            "idle",
+            "Athena Cleanse Start",
+            None,
+        );
+        put(
+            "number.f2_peri_ph_down_ml",
+            "15",
+            "pH Down Dose mL",
+            Some("mL"),
+        );
+        put(
+            "button.f2_peri_ph_down_start",
+            "idle",
+            "pH Down Start",
+            None,
+        );
 
         Self {
             states: RwLock::new(m),
@@ -460,6 +554,29 @@ impl HaBackend for DemoHaClient {
 
     async fn trigger_entity(&self, entity_or_service: &str) -> Result<()> {
         self.set_switch(entity_or_service, true).await
+    }
+
+    async fn set_number(&self, entity_id: &str, value: f64) -> Result<()> {
+        let mut map = self.states.write().await;
+        let now = chrono::Utc::now().to_rfc3339();
+        let val = format!("{:.1}", value);
+        if let Some(st) = map.get_mut(entity_id) {
+            st.state = val;
+            st.last_changed = now.clone();
+            st.last_updated = now;
+        } else {
+            map.insert(
+                entity_id.to_string(),
+                HaEntityState {
+                    entity_id: entity_id.to_string(),
+                    state: val,
+                    attributes: json!({ "friendly_name": entity_id, "unit_of_measurement": "mL" }),
+                    last_changed: now.clone(),
+                    last_updated: now,
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn list_services(&self) -> Result<Vec<String>> {

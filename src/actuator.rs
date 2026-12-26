@@ -438,6 +438,9 @@ mod tests {
         async fn trigger_entity(&self, _entity_id: &str) -> anyhow::Result<()> {
             Ok(())
         }
+        async fn set_number(&self, _entity_id: &str, _val: f64) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn send_notification(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }

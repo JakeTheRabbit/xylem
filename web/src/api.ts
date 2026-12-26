@@ -1,9 +1,11 @@
 import type { CurvePreview, EntityPickerItem, RoomConfig, SystemSnapshot } from "./types";
 
-/** Resolves API paths relative to current page so Home Assistant Ingress subpaths work out of the box. */
 function apiUrl(subpath: string): string {
   const clean = subpath.replace(/^\/+/, "");
-  return new URL(clean, window.location.href.endsWith("/") ? window.location.href : window.location.href + "/").toString();
+  return new URL(
+    clean,
+    window.location.href.endsWith("/") ? window.location.href : window.location.href + "/"
+  ).toString();
 }
 
 export function wsStreamUrl(): string {
@@ -54,6 +56,20 @@ export const api = {
     req<{ ok: boolean }>(`api/rooms/${encodeURIComponent(id)}/stop`, { method: "POST" }),
   clearFault: (id: string) =>
     req<{ ok: boolean }>(`api/rooms/${encodeURIComponent(id)}/clear-fault`, { method: "POST" }),
+  manualDose: (id: string, pump_id: string, ml: number) =>
+    req<{ ok: boolean; ml: number }>(`api/rooms/${encodeURIComponent(id)}/dose`, {
+      method: "POST",
+      body: JSON.stringify({ pump_id, ml }),
+    }),
+  triggerAutoTrim: (id: string) =>
+    req<{ ok: boolean; action: string; message?: string }>(
+      `api/rooms/${encodeURIComponent(id)}/auto-trim`,
+      { method: "POST" }
+    ),
+  unlockPh: (id: string) =>
+    req<{ ok: boolean }>(`api/rooms/${encodeURIComponent(id)}/unlock-ph`, { method: "POST" }),
+  autoImportHa: () =>
+    req<{ ok: boolean; imported: string[] }>("api/ha/auto-import", { method: "POST" }),
   ackEvent: (eventId: number) =>
     req<{ ok: boolean }>(`api/events/${eventId}/ack`, { method: "POST" }),
   getHaEntities: () =>
